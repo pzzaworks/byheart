@@ -60,9 +60,7 @@ The transcript knows the difference: it holds everything the agent read before i
 You need Rust 1.90 or newer:
 
 ```bash
-git clone https://github.com/pzzaworks/byheart.git
-cd byheart
-cargo install --path crates/byheart
+cargo install byheart
 ```
 
 ## Quick start
@@ -143,6 +141,9 @@ Run it where the packages are installed, or there is nothing to check against. H
 ## Development
 
 ```bash
+git clone https://github.com/pzzaworks/byheart.git
+cd byheart
+
 cargo build
 cargo test
 cargo clippy --all-targets
