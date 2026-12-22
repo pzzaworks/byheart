@@ -5,6 +5,8 @@
 <h3 align="center">Know which code your agent looked up and which it remembered.</h3>
 
 <p align="center">
+  <a href="https://crates.io/crates/byheart"><img src="https://img.shields.io/crates/v/byheart.svg" alt="Crates.io" /></a>
+  <a href="https://crates.io/crates/byheart"><img src="https://img.shields.io/crates/d/byheart.svg" alt="Crates.io downloads" /></a>
   <a href="https://byheart.pzza.works"><img src="https://img.shields.io/badge/site-byheart.pzza.works-1e1e1e" alt="Website" /></a>
   <a href="https://byheart.pzza.works/guide"><img src="https://img.shields.io/badge/docs-guide-1e1e1e" alt="Guide" /></a>
   <img src="https://img.shields.io/badge/rust-1.90%2B-b7410e?logo=rust&logoColor=white" alt="Rust 1.90 or newer" />
@@ -62,6 +64,8 @@ You need Rust 1.90 or newer:
 ```bash
 cargo install byheart
 ```
+
+The crate is on [crates.io](https://crates.io/crates/byheart).
 
 ## Quick start
 
