@@ -21,8 +21,9 @@ use verify::{Installed, Verdict, declared_in};
 #[derive(Parser)]
 #[command(version, about = "Tells code an agent looked up from code it wrote from memory")]
 struct Cli {
-    #[arg(long, global = true, default_value = ".")]
-    repo: PathBuf,
+    /// The repository to look at: this folder by default, and for `gate` the one the session began in.
+    #[arg(long, global = true)]
+    repo: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -147,7 +148,9 @@ fn main() -> anyhow::Result<ExitCode> {
         agent_sessions::hook::capture(agent, &payload, &agent_sessions::hook::root())?;
         return Ok(ExitCode::SUCCESS);
     }
-    let repo = cli.repo.canonicalize().with_context(|| format!("{} is not a folder", cli.repo.display()))?;
+    let given = cli.repo.is_some();
+    let repo = cli.repo.unwrap_or_else(|| ".".into());
+    let repo = repo.canonicalize().with_context(|| format!("{} is not a folder", repo.display()))?;
     match cli.command {
         Command::Audit { which, json } => {
             let found = reports(&repo, &which)?;
@@ -167,7 +170,7 @@ fn main() -> anyhow::Result<ExitCode> {
             return Ok(if clean { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
         Command::Blame { file } => blame(&repo, &file)?,
-        Command::Gate => gate(&repo, &payload)?,
+        Command::Gate => gate(given.then_some(repo.as_path()), &payload)?,
         Command::Hook { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
@@ -242,7 +245,7 @@ fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
 }
 
 /// Reads a stop hook's payload and answers in the shape Claude Code expects.
-fn gate(repo: &Path, payload: &str) -> anyhow::Result<()> {
+fn gate(repo: Option<&Path>, payload: &str) -> anyhow::Result<()> {
     let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
     // Already sent back once: let the agent finish instead of looping.
     if payload["stop_hook_active"] == true {
@@ -251,6 +254,10 @@ fn gate(repo: &Path, payload: &str) -> anyhow::Result<()> {
     let Some(file) = payload["transcript_path"].as_str().map(PathBuf::from) else { return Ok(()) };
     let codex = file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("rollout-"));
     let session = if codex { agent_sessions::parse::codex(&file)? } else { agent_sessions::parse::claude(&file)? };
+    // A hook runs wherever the agent last went, which may be a folder inside
+    // the project. The session began in the project itself.
+    let repo = repo.or(session.cwd.as_deref()).unwrap_or(Path::new(".")).canonicalize().context("the session's folder")?;
+    let repo = repo.as_path();
     let Some(report) = report(&session, repo, &instructions(repo), &declared_in(repo)) else { return Ok(()) };
     let mut reports = [report];
     verify(&mut reports, repo);

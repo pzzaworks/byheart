@@ -48,7 +48,7 @@ byheart blame server.ts           # the origin of every claim, beside its line
 byheart check                     # exit 1 when something written by heart does not hold
 ```
 
-Run it where the packages are installed, or there is nothing to check against.
+Run it where the packages are installed, or there is nothing to check against. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 In Claude Code, add `byheart gate` as a command for the `Stop` event in your hook settings. It answers only when something written from memory is missing from the installed code, and never loops.
 

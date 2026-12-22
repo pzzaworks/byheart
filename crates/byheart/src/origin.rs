@@ -166,7 +166,14 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
             EventKind::Call { id, name, input } => {
                 calls.insert(id, source(name, input, repo));
                 let cwd = session.cwd_at(at).map_or(repo, PathBuf::as_path);
-                for action in actions(name, input) {
+                let done = actions(name, input);
+                // A refused or failed write put nothing in the file. A script
+                // may write first and fail later, so its writes still count.
+                let script = done.iter().any(|action| matches!(action, Action::Shell { .. }));
+                if !script && session.result_of(at).is_some_and(|(_, error)| error) {
+                    continue;
+                }
+                for action in done {
                     let Action::Write { path, added, removed } = action else { continue };
                     let Some(file) = relative(repo, cwd, &path) else { continue };
                     mine.extend(declared(&added).map(str::to_owned));
@@ -250,6 +257,16 @@ mod tests {
     fn reading_after_writing_does_not_count() {
         let [call, result] = read("1", "a.ts", "import ky from 'ky'");
         assert_eq!(origins(&session(vec![write("a.ts", "import ky from 'ky'"), call, result]))["ky"], Origin::Heart);
+    }
+
+    #[test]
+    fn a_write_that_failed_claims_nothing() {
+        let answer = |error| EventKind::Result { call: "w".into(), text: String::new(), error };
+        assert!(origins(&session(vec![write("a.ts", "import ky from 'ky'"), answer(true)])).is_empty());
+        assert_eq!(origins(&session(vec![write("a.ts", "import ky from 'ky'"), answer(false)])).len(), 1);
+        let script = json!({ "command": "cat > a.ts <<'EOF'\nimport ky from 'ky'\nEOF\nnode a.ts" });
+        let run = EventKind::Call { id: "w".into(), name: "Bash".into(), input: script };
+        assert!(origins(&session(vec![run, answer(true)])).contains_key("ky"), "the script failed after it wrote");
     }
 
     #[test]

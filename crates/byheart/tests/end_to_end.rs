@@ -1,0 +1,62 @@
+//! Runs the built program on a recorded session, from the audit to the gate.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use serde_json::{Value, json};
+
+fn byheart(home: &Path, folder: &Path, args: &[&str], input: &str) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_byheart"));
+    command.env_clear().env("HOME", home).current_dir(folder).args(args);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    // A command that does not read its input may have ended already.
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_name_from_the_wrong_path_is_found_and_sent_back_once() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let repo = repo.path().canonicalize().unwrap();
+    let package = repo.join("node_modules/tiny");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(repo.join("package.json"), r#"{ "dependencies": { "tiny": "1.0.0" } }"#).unwrap();
+    std::fs::write(package.join("package.json"), r#"{ "name": "tiny", "version": "1.0.0", "type": "module", "exports": { ".": "./index.js", "./extra": "./extra.js" } }"#).unwrap();
+    std::fs::write(package.join("index.d.ts"), "export declare const start: (then: () => void) => void;\n").unwrap();
+    std::fs::write(package.join("extra.d.ts"), "export declare const stop: () => void;\n").unwrap();
+
+    let code = "import { start } from \"tiny\";\nimport { finish } from \"tiny/extra\";\nstart(finish);\n";
+    std::fs::write(repo.join("a.mjs"), code).unwrap();
+    let slug: String = repo.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let folder = home.path().join(".claude/projects").join(slug);
+    std::fs::create_dir_all(&folder).unwrap();
+    let transcript = folder.join("one.jsonl");
+    // The last record comes from a folder below: the agent went there.
+    let lines = [
+        json!({ "type": "user", "cwd": repo, "message": { "role": "user", "content": "Write a.mjs" } }),
+        json!({ "type": "assistant", "cwd": repo, "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "w", "name": "Write", "input": { "file_path": repo.join("a.mjs"), "content": code } }] } }),
+        json!({ "type": "user", "cwd": package, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "w", "content": "done" }] } }),
+    ];
+    std::fs::write(&transcript, lines.map(|line| line.to_string()).join("\n")).unwrap();
+
+    let audit = byheart(home.path(), &repo, &["audit", "--json"], "");
+    let audit: Value = serde_json::from_slice(&audit.stdout).unwrap();
+    assert!(audit[0]["findings"].as_array().unwrap().iter().all(|finding| finding["origin"] == "heart"), "{audit}");
+
+    let check = byheart(home.path(), &repo, &["check"], "");
+    let said = String::from_utf8_lossy(&check.stdout).into_owned();
+    assert_eq!(check.status.code(), Some(1));
+    assert!(said.lines().count() == 1 && said.contains("finish"), "{said}");
+
+    let payload = |again: bool| json!({ "cwd": package, "transcript_path": transcript, "stop_hook_active": again }).to_string();
+    let gate = byheart(home.path(), &package, &["gate"], &payload(false));
+    let answer: Value = serde_json::from_slice(&gate.stdout).expect("the gate answers from a folder below the project too");
+    assert_eq!(answer["decision"], "block");
+    assert!(answer["reason"].as_str().unwrap().contains("finish"));
+    assert!(byheart(home.path(), &package, &["gate"], &payload(true)).stdout.is_empty(), "never twice");
+
+    std::fs::write(repo.join("a.mjs"), code.replace("finish", "stop")).unwrap();
+    assert!(byheart(home.path(), &repo, &["check"], "").status.success(), "a mended mistake is no longer wrong");
+    assert!(byheart(home.path(), &repo, &["gate"], &payload(false)).stdout.is_empty());
+}
