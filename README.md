@@ -68,12 +68,6 @@ cargo install byheart
 
 The crate is on [crates.io](https://crates.io/crates/byheart).
 
-`init` and `nudge` are newer than the release there. Until the next one, install from this repository to get them:
-
-```bash
-cargo install --git https://github.com/pzzaworks/byheart byheart
-```
-
 ## Quick start
 
 Set it up once for the agents on your machine:
