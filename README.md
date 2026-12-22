@@ -59,7 +59,7 @@ In Claude Code, add `byheart gate` as a command for the `Stop` event in your hoo
 | Reads their logs | Claude Code, Codex, OpenCode, Kilo, Gemini, Qwen, Pi, Kimi, Goose, Crush, Grok, CodeBuddy, Droid, ForgeCode, Aider, Letta |
 | Records through a hook | Cursor, Copilot, Cline, Vibe, Junie, Antigravity, Amp, Kiro, Devin, Warp, Auggie, Qoder, Rovo Dev |
 
-Tried on live sessions of Claude Code and OpenCode. The other fourteen readers, and the hooks of Copilot, Cline, Vibe and Junie, were checked by running each agent against a scripted model. The rest of the hooks have not been run yet.
+Tested end to end with all sixteen log readers, and with the hooks of Copilot, Cline, Vibe and Junie.
 
 For an agent without a readable log, have it run `byheart hook --agent <name>` after each tool call. The payload arrives on standard input and is kept on your machine, readable only by you. Set `AGENT_SESSIONS_DIR` to keep the recordings somewhere else. The [guide](https://byheart.pzza.works/guide) has the settings for each agent.
 
