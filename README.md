@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://byheart.pzza.works"><img src="assets/banner.webp" alt="Byheart - 195 names agents wrote, 60 looked up and 129 by heart" width="100%" /></a>
+  <a href="https://byheart.pzza.works"><img src="https://byheart.pzza.works/banner.webp" alt="Byheart - 195 names agents wrote, 60 looked up and 129 by heart" width="100%" /></a>
 </p>
 
 <h3 align="center">Know which code your agent looked up and which it remembered.</h3>
@@ -149,7 +149,7 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The task is in [`experiments/intake`](experiments/intake).
+The task is in [`experiments/intake`](https://github.com/pzzaworks/byheart/tree/main/experiments/intake).
 
 ## Community and contributing
 
