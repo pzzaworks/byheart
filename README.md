@@ -54,6 +54,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Three origins.** Every package, imported name, method and version in the written code is *read* (it appeared in a file, a search result or command output), *told* (it was in your prompt or instructions) or *by heart*.
 - **Checks the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
+- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code.
 - **Stays local.** One binary, no account, no server, no telemetry.
 
@@ -67,9 +68,21 @@ cargo install byheart
 
 The crate is on [crates.io](https://crates.io/crates/byheart).
 
+`init` and `nudge` are newer than the release there. Until the next one, install from this repository to get them:
+
+```bash
+cargo install --git https://github.com/pzzaworks/byheart byheart
+```
+
 ## Quick start
 
-In the project your agent just worked in:
+Set it up once for the agents on your machine:
+
+```bash
+byheart init                      # or: byheart init --agent claude,codex
+```
+
+Or look back, in the project your agent just worked in:
 
 ```bash
 byheart audit                     # the newest session
@@ -92,14 +105,27 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 | `byheart audit` | Counts the claims of the newest session by origin and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when something written by heart is not in the installed code |
+| `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
+| `byheart nudge --agent <name>` | The hook that answers after each edit |
 | `byheart gate` | The same check as a stop hook |
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
 `--repo <path>` looks at another repository than the current folder.
 
-### Gate the agent
+### Set up your agents
 
-In Claude Code, add `byheart gate` as a command for the `Stop` event in your hook settings. It answers only when something written from memory is missing from the installed code. It sends the agent back once, never in a loop.
+`byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. Your other hooks stay as they are, and running it again changes nothing.
+
+From then on, an agent that imports a name from the wrong path reads this right after the edit:
+
+```text
+These imports do not match the installed packages:
+- symbol getConnInfo (hono/conninfo) in server.ts: not exported by hono/conninfo. It is exported by `@hono/node-server/conninfo`
+```
+
+The way out is looked up in the same package and its installed family, here `@hono`. Byheart stays silent about everything it cannot decide. In Claude Code and Codex it also checks once more before the agent stops, and sends it back once, never in a loop.
+
+Codex asks you to trust new hooks: open `/hooks` there once. Restart OpenCode after `init`.
 
 ## Supported agents
 
@@ -130,6 +156,8 @@ Claude Code with Haiku and OpenCode with GLM 5.3 Flash each wrote the same small
 The three wrong ones were all a real name imported from the wrong path, and two of the six servers did not start because of it. With releases from years ago, six more runs read 129 of 190 claims and got nothing wrong from memory.
 
 That is twelve runs of one task with two small models. Holding means the name exists, not that it does what the agent believes, and a method is only ever *found* or *not decided*. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
+
+With the hooks of `byheart init`, Claude Code with Haiku wrote the service again. Without hooks, 3 of 8 servers did not start because of a wrong import. With them, all 9 got past their imports. The hint spoke up in two of the nine, and the agent fixed both. That is a small sample, but it is the mistake the hint is made for.
 
 ## When to use it
 

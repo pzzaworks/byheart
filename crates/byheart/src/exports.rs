@@ -106,6 +106,32 @@ pub fn names(file: &Path) -> Option<BTreeSet<String>> {
     Some(out)
 }
 
+/// The import paths of a package that do export `wanted`.
+pub fn exporters(dir: &Path, package: &str, wanted: &str) -> Vec<String> {
+    let manifest = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
+    let mut paths: Vec<&str> = manifest["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix('.')).filter(|key| !key.contains('*')).collect();
+    // The shortest path is the one a person would write.
+    paths.sort_by_key(|path| (path.len(), *path));
+    let exports = |path: &&str| matches!(entry(dir, path.trim_start_matches('/')), Entry::Types(file) if names(&file).is_some_and(|names| names.contains(wanted)));
+    paths.into_iter().filter(exports).take(2).map(|path| format!("{package}{path}")).collect()
+}
+
+/// Exported names that share most of their letters with `wanted`, best first.
+pub fn near(names: &BTreeSet<String>, wanted: &str) -> Vec<String> {
+    let pairs = |name: &str| -> BTreeSet<(char, char)> {
+        let name = name.to_lowercase();
+        name.chars().zip(name.chars().skip(1)).collect()
+    };
+    let own = pairs(wanted);
+    let score = |name: &String| {
+        let other = pairs(name);
+        2.0 * own.intersection(&other).count() as f64 / (own.len() + other.len()).max(1) as f64
+    };
+    let mut found: Vec<(f64, &String)> = names.iter().map(|name| (score(name), name)).filter(|(score, _)| *score >= 0.6).collect();
+    found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    found.into_iter().take(3).map(|(_, name)| name.clone()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +163,15 @@ mod tests {
         assert_eq!(of("conninfo"), ["GetConnInfo"]);
         assert_eq!(of("x/one"), ["One"]);
         assert_eq!(entry(dir.path(), "limiter"), Entry::Closed);
+        assert_eq!(exporters(dir.path(), "hono", "GetConnInfo"), ["hono/conninfo"]);
+        assert!(exporters(dir.path(), "hono", "rateLimiter").is_empty());
+    }
+
+    #[test]
+    fn suggests_only_close_names() {
+        let names = BTreeSet::from(["getConnInfo", "getCookie", "serve"].map(str::to_owned));
+        assert_eq!(near(&names, "getConnectionInfo"), ["getConnInfo"]);
+        assert!(near(&names, "rateLimiter").is_empty());
     }
 
     #[test]

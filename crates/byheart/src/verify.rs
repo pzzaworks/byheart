@@ -1,13 +1,13 @@
 //! Checks what was written by heart against what is installed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use serde::Serialize;
 
 use crate::claim::{Class, Language, claims, language, package};
-use crate::exports::{Entry, entry, names};
+use crate::exports::{Entry, entry, exporters, near, names};
 use crate::origin::{Traced, declared, holds};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -80,6 +80,34 @@ impl Installed {
             Class::Version => self.version(item),
             Class::Url | Class::Model | Class::Flag => Verdict::Open,
         }
+    }
+
+    /// Where a name that is not exported really is, or what it may be called.
+    pub fn hint(&self, item: &Traced) -> Option<String> {
+        let of = item.claim.of.as_deref().filter(|_| item.claim.class == Class::Symbol && language(&item.file) == Some(Language::Script))?;
+        let name = package(of).unwrap_or(of);
+        let dir = self.package(Language::Script, name, &item.file)??;
+        let quoted = |list: Vec<String>| list.iter().map(|item| format!("`{item}`")).collect::<Vec<_>>().join(", ");
+        let mut found = exporters(&dir, name, &item.claim.text);
+        if found.is_empty() {
+            // An adapter may have it: `hono` keeps some names in `@hono/node-server`.
+            let kin = self.kin(name, &item.file).into_iter();
+            found = kin.filter_map(|other| Some((self.package(Language::Script, &other, &item.file)??, other))).flat_map(|(dir, other)| exporters(&dir, &other, &item.claim.text)).take(2).collect();
+        }
+        if !found.is_empty() {
+            return Some(format!("It is exported by {}", quoted(found)));
+        }
+        let Entry::Types(file) = entry(&dir, of[name.len()..].trim_start_matches('/')) else { return None };
+        let close = near(&names(&file)?, &item.claim.text);
+        (!close.is_empty()).then(|| format!("{of} has {}", quoted(close)))
+    }
+
+    /// The installed packages from the same family as `name`: `@hono/...` for `hono`.
+    fn kin(&self, name: &str, file: &str) -> BTreeSet<String> {
+        let family = name.trim_start_matches('@').split('/').next().unwrap_or_default();
+        let scopes = self.repo.join(file).ancestors().skip(1).take_while(|dir| dir.starts_with(&self.repo)).map(|dir| dir.join(format!("node_modules/@{family}"))).collect::<Vec<_>>();
+        let scoped = scopes.iter().filter_map(|scope| std::fs::read_dir(scope).ok()).flatten().filter_map(Result::ok).map(|entry| format!("@{family}/{}", entry.file_name().to_string_lossy()));
+        scoped.chain([family.to_owned()]).filter(|other| other != name).collect()
     }
 
     /// `None` when this ecosystem cannot be checked here, `Some(None)` when the

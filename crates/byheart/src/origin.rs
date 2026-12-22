@@ -98,7 +98,8 @@ fn source(name: &str, input: &serde_json::Value, repo: &Path) -> String {
     }
 }
 
-fn relative(repo: &Path, cwd: &Path, path: &str) -> Option<String> {
+/// `path` as seen from the repository root, when it lies inside it.
+pub fn relative(repo: &Path, cwd: &Path, path: &str) -> Option<String> {
     // `$DIR/a.ts` names a folder only the shell knew.
     if path.contains('$') {
         return None;

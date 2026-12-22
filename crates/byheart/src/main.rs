@@ -10,12 +10,13 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use agent_sessions::{Session, map_sessions};
+use agent_sessions::setup::{self, Host, Moment};
+use agent_sessions::{Action, EventKind, Session, actions, hook, map_sessions};
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use origin::{Origin, Traced, holds, instructions, trace};
+use origin::{Origin, Traced, holds, instructions, relative, trace};
 use verify::{Installed, Verdict, declared_in};
 
 #[derive(Parser)]
@@ -53,6 +54,20 @@ enum Command {
     Check {
         #[command(flatten)]
         which: Which,
+    },
+    /// Set byheart up for the agents on this machine, through their own hooks.
+    Init {
+        /// Only these agents, for example `claude,codex`.
+        #[arg(long = "agent", value_delimiter = ',')]
+        agents: Vec<String>,
+        /// Take it out again.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// A hook after each tool call: names an import that is not there, and where it is.
+    Nudge {
+        #[arg(long)]
+        agent: String,
     },
     /// A stop hook: sends the agent back when its memory was wrong.
     Gate,
@@ -141,11 +156,24 @@ fn main() -> anyhow::Result<ExitCode> {
     agent_sessions::allow_closed_pipe();
     let cli = Cli::parse();
     let mut payload = String::new();
-    if matches!(cli.command, Command::Hook { .. } | Command::Gate) {
+    if matches!(cli.command, Command::Hook { .. } | Command::Nudge { .. } | Command::Gate) {
         std::io::stdin().read_to_string(&mut payload)?;
     }
     if let Command::Hook { agent } = &cli.command {
         agent_sessions::hook::capture(agent, &payload, &agent_sessions::hook::root())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::Init { agents, remove } = &cli.command {
+        setup::init("byheart", agents, *remove, wishes)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::Nudge { agent } = &cli.command {
+        // The agent's work goes on whatever happens here.
+        match nudge(agent, &payload) {
+            Ok(Some(answer)) => println!("{answer}"),
+            Ok(None) => {}
+            Err(error) => eprintln!("byheart: {error:#}"),
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let given = cli.repo.is_some();
@@ -171,7 +199,7 @@ fn main() -> anyhow::Result<ExitCode> {
         }
         Command::Blame { file } => blame(&repo, &file)?,
         Command::Gate => gate(given.then_some(repo.as_path()), &payload)?,
-        Command::Hook { .. } => unreachable!("handled above"),
+        Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -244,6 +272,60 @@ fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What to run in an agent, and when.
+fn wishes(host: &Host) -> Vec<(Moment, String)> {
+    let mut out = vec![(Moment::After, format!("nudge --agent {}", host.id))];
+    if host.recorded {
+        out.extend([Moment::Prompt, Moment::Failed].map(|moment| (moment, format!("hook --agent {}", host.id))));
+    }
+    // The gate reads the transcript, and these two are the ones it can read.
+    if matches!(host.id, "claude" | "codex") {
+        out.push((Moment::Stop, "gate".into()));
+    }
+    out
+}
+
+/// Looks at what a tool call has just written. It speaks only of imports that
+/// the installed package surely does not export: a package may still be about
+/// to be installed, but a name that is not in it will not appear.
+fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
+    if setup::host_of(agent).is_some_and(|host| host.recorded) {
+        hook::capture(agent, payload, &hook::root())?;
+    }
+    let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
+    let Some(session) = hook::moment(agent, &payload) else { return Ok(None) };
+    let EventKind::Call { name: tool, input, .. } = &session.events[0].kind else { return Ok(None) };
+    let cwd = session.cwd.clone().unwrap_or_else(|| ".".into()).canonicalize()?;
+    let mut lines = Vec::new();
+    for action in actions(tool, input) {
+        let Action::Write { path, added, .. } = action else { continue };
+        let Some(folder) = cwd.join(&path).parent().filter(|folder| folder.is_dir()).map(Path::to_path_buf) else { continue };
+        let repo = hook::project(&folder);
+        // Without a `.git` the project is where the agent stands.
+        let repo = if repo.join(".git").exists() || !folder.starts_with(&cwd) { repo } else { cwd.clone() };
+        let Some(file) = relative(&repo, &cwd, &path) else { continue };
+        let mut installed = Installed::new(&repo);
+        for claim in claim::claims(&file, &added) {
+            let item = Traced { claim, file: file.clone(), origin: Origin::Heart };
+            let sure = item.claim.class == claim::Class::Symbol && claim::language(&file) == Some(claim::Language::Script);
+            if !sure || !standing(&repo, &item) {
+                continue;
+            }
+            if let Verdict::Missing(why) = installed.check(&item) {
+                lines.push(finding(&item, &why, &installed));
+            }
+        }
+    }
+    let text = (!lines.is_empty()).then(|| format!("These imports do not match the installed packages:\n{}", lines.join("\n")));
+    Ok(text.map(|text| agent_sessions::reply::reply(agent, &payload, &text)))
+}
+
+/// One mistake on one line, with the way out when the package shows it.
+fn finding(item: &Traced, why: &str, installed: &Installed) -> String {
+    let hint = installed.hint(item).map(|hint| format!(". {hint}")).unwrap_or_default();
+    format!("- {} in {}: {why}{hint}", name(item), item.file)
+}
+
 /// Reads a stop hook's payload and answers in the shape Claude Code expects.
 fn gate(repo: Option<&Path>, payload: &str) -> anyhow::Result<()> {
     let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
@@ -261,7 +343,8 @@ fn gate(repo: Option<&Path>, payload: &str) -> anyhow::Result<()> {
     let Some(report) = report(&session, repo, &instructions(repo), &declared_in(repo)) else { return Ok(()) };
     let mut reports = [report];
     verify(&mut reports, repo);
-    let lines: Vec<String> = wrong(&reports[0]).map(|(item, why)| format!("- {} in {}: {why}", name(item), item.file)).collect();
+    let installed = Installed::new(repo);
+    let lines: Vec<String> = wrong(&reports[0]).map(|(item, why)| finding(item, why, &installed)).collect();
     if !lines.is_empty() {
         let reason = format!("You wrote these from memory and the installed code disagrees. Look each one up, then fix it:\n{}", lines.join("\n"));
         println!("{}", serde_json::json!({ "decision": "block", "reason": reason }));

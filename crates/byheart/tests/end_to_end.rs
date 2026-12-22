@@ -54,6 +54,26 @@ fn a_name_from_the_wrong_path_is_found_and_sent_back_once() {
     let answer: Value = serde_json::from_slice(&gate.stdout).expect("the gate answers from a folder below the project too");
     assert_eq!(answer["decision"], "block");
     assert!(answer["reason"].as_str().unwrap().contains("finish"));
+
+    // The same mistake, named the moment it is written.
+    let wrote = |text: &str| json!({ "hook_event_name": "PostToolUse", "cwd": repo, "tool_name": "Write", "tool_input": { "file_path": repo.join("a.mjs"), "content": text }, "tool_response": {} }).to_string();
+    let nudge = |agent: &str, text: &str| byheart(home.path(), &repo, &["nudge", "--agent", agent], &wrote(text));
+    let answer: Value = serde_json::from_slice(&nudge("claude", code).stdout).unwrap();
+    let said = answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(said.contains("finish") && !said.contains("start"), "{said}");
+    assert!(nudge("claude", "import { start } from 'tiny';\nimport { x } from 'not-yet-installed';").stdout.is_empty());
+    let moved = "import { stop } from 'tiny';\n";
+    std::fs::write(repo.join("a.mjs"), moved).unwrap();
+    assert!(String::from_utf8_lossy(&nudge("opencode", moved).stdout).contains("exported by `tiny/extra`"));
+    let kin = repo.join("node_modules/@tiny/node");
+    std::fs::create_dir_all(&kin).unwrap();
+    std::fs::write(kin.join("package.json"), r#"{ "exports": { "./info": { "types": "./info.d.ts" } } }"#).unwrap();
+    std::fs::write(kin.join("info.d.ts"), "declare const info: 1;\nexport { info };\n").unwrap();
+    let moved = "import { info } from 'tiny';\n";
+    std::fs::write(repo.join("a.mjs"), moved).unwrap();
+    assert!(String::from_utf8_lossy(&nudge("opencode", moved).stdout).contains("exported by `@tiny/node/info`"));
+    std::fs::write(repo.join("a.mjs"), code).unwrap();
+    assert!(nudge("claude", "not json").status.success());
     assert!(byheart(home.path(), &package, &["gate"], &payload(true)).stdout.is_empty(), "never twice");
 
     std::fs::write(repo.join("a.mjs"), code.replace("finish", "stop")).unwrap();
