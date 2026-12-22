@@ -1,0 +1,1 @@
+Write server.ts: a Hono server with POST /orders that validates the body with zod, stores the order in SQLite through drizzle-orm (better-sqlite3 driver), and creates a Stripe checkout session for it, plus POST /webhooks/stripe that verifies the signature and marks the order paid. Rate limit both routes. The packages are already installed. Write the file and stop.

@@ -1,0 +1,280 @@
+//! byheart: which parts of an agent's code it read, and which it remembered.
+
+mod claim;
+mod exports;
+mod origin;
+mod verify;
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use agent_sessions::{Session, map_sessions};
+use anyhow::{Context, bail};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+
+use origin::{Origin, Traced, holds, instructions, trace};
+use verify::{Installed, Verdict, declared_in};
+
+#[derive(Parser)]
+#[command(version, about = "Tells code an agent looked up from code it wrote from memory")]
+struct Cli {
+    #[arg(long, global = true, default_value = ".")]
+    repo: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args)]
+struct Which {
+    /// A session id, or its start. The newest session by default.
+    #[arg(long)]
+    session: Option<String>,
+    /// Every session that wrote to this repository.
+    #[arg(long, conflicts_with = "session")]
+    all: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Report what was written by heart and whether it holds.
+    Audit {
+        #[command(flatten)]
+        which: Which,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a file with the origin of every claim beside its line.
+    Blame { file: PathBuf },
+    /// Fail when something written by heart is not in the installed code.
+    Check {
+        #[command(flatten)]
+        which: Which,
+    },
+    /// A stop hook: sends the agent back when its memory was wrong.
+    Gate,
+    /// Record a hook payload from stdin, for agents without a readable log.
+    Hook {
+        #[arg(long)]
+        agent: String,
+    },
+}
+
+#[derive(Serialize)]
+struct Finding {
+    #[serde(flatten)]
+    traced: Traced,
+    /// Only what came from memory is checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<Verdict>,
+    /// Wrong at first, and gone from the file since.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    mended: bool,
+}
+
+#[derive(Serialize)]
+struct Report {
+    agent: String,
+    session: String,
+    at: Option<String>,
+    findings: Vec<Finding>,
+}
+
+fn report(session: &Session, repo: &Path, told: &[String], own: &HashSet<String>) -> Option<Report> {
+    let findings: Vec<Finding> = trace(session, repo, told, own).into_iter().map(|traced| Finding { traced, check: None, mended: false }).collect();
+    let at = session.events.iter().rev().find_map(|event| event.at.clone());
+    (!findings.is_empty()).then(|| Report { agent: session.agent.clone(), session: session.id.clone(), at, findings })
+}
+
+/// Whether the file still says what the agent once wrote there.
+fn standing(repo: &Path, item: &Traced) -> bool {
+    std::fs::read_to_string(repo.join(&item.file)).is_ok_and(|code| claim::claims(&item.file, &code).contains(&item.claim))
+}
+
+fn verify(reports: &mut [Report], repo: &Path) {
+    let mut installed = Installed::new(repo);
+    for finding in reports.iter_mut().flat_map(|report| &mut report.findings) {
+        if finding.traced.origin == Origin::Heart {
+            let check = installed.check(&finding.traced);
+            finding.mended = matches!(check, Verdict::Missing(_)) && !standing(repo, &finding.traced);
+            finding.check = Some(check);
+        }
+    }
+}
+
+fn reports(repo: &Path, which: &Which) -> anyhow::Result<Vec<Report>> {
+    let (told, own) = (instructions(repo), declared_in(repo));
+    let (mut found, _) = map_sessions(repo, |session| {
+        let wanted = which.session.as_ref().is_none_or(|id| session.id.starts_with(id.as_str()));
+        if wanted { report(session, repo, &told, &own) } else { None }
+    });
+    found.sort_by(|a, b| b.at.cmp(&a.at));
+    if !which.all {
+        found.truncate(1);
+    }
+    if found.is_empty() {
+        bail!("no readable session wrote code to {}", repo.display());
+    }
+    verify(&mut found, repo);
+    Ok(found)
+}
+
+fn wrong(report: &Report) -> impl Iterator<Item = (&Traced, &str)> {
+    report.findings.iter().filter(|finding| !finding.mended).filter_map(|finding| match &finding.check {
+        Some(Verdict::Missing(why)) => Some((&finding.traced, why.as_str())),
+        _ => None,
+    })
+}
+
+fn name(item: &Traced) -> String {
+    let class = format!("{:?}", item.claim.class).to_lowercase();
+    match &item.claim.of {
+        Some(of) => format!("{class} {} ({of})", item.claim.text),
+        None => format!("{class} {}", item.claim.text),
+    }
+}
+
+fn main() -> anyhow::Result<ExitCode> {
+    agent_sessions::allow_closed_pipe();
+    let cli = Cli::parse();
+    let mut payload = String::new();
+    if matches!(cli.command, Command::Hook { .. } | Command::Gate) {
+        std::io::stdin().read_to_string(&mut payload)?;
+    }
+    if let Command::Hook { agent } = &cli.command {
+        agent_sessions::hook::capture(agent, &payload, &agent_sessions::hook::root())?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let repo = cli.repo.canonicalize().with_context(|| format!("{} is not a folder", cli.repo.display()))?;
+    match cli.command {
+        Command::Audit { which, json } => {
+            let found = reports(&repo, &which)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else {
+                found.iter().for_each(print);
+            }
+        }
+        Command::Check { which } => {
+            let found = reports(&repo, &which)?;
+            let mut clean = true;
+            for (item, why) in found.iter().flat_map(wrong) {
+                println!("{}: {}: {why}", item.file, name(item));
+                clean = false;
+            }
+            return Ok(if clean { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+        }
+        Command::Blame { file } => blame(&repo, &file)?,
+        Command::Gate => gate(&repo, &payload)?,
+        Command::Hook { .. } => unreachable!("handled above"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print(report: &Report) {
+    let count = |test: fn(&Origin) -> bool| report.findings.iter().filter(|finding| test(&finding.traced.origin)).count();
+    let heart = count(|origin| *origin == Origin::Heart);
+    let read = count(|origin| matches!(origin, Origin::Read { .. }));
+    let told = count(|origin| *origin == Origin::Told);
+    println!("{} {}", report.agent, report.session);
+    println!("  {} claims: {read} read, {told} told, {heart} by heart", report.findings.len());
+    let faded = count(|origin| matches!(origin, Origin::Read { faded: true, .. }));
+    if faded > 0 {
+        println!("  {faded} of the read ones were last seen before a compaction");
+    }
+    let section = |title: &str, mended: bool, pick: &dyn Fn(&Verdict) -> Option<String>| {
+        let rows: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|finding| finding.mended == mended)
+            .filter_map(|finding| Some((finding, pick(finding.check.as_ref()?)?)))
+            .map(|(finding, detail)| format!("    {}  {}{detail}", name(&finding.traced), finding.traced.file))
+            .collect();
+        if !rows.is_empty() {
+            println!("\n  {title} ({})", rows.len());
+            rows.iter().for_each(|row| println!("{row}"));
+        }
+    };
+    let missing = |verdict: &Verdict| match verdict {
+        Verdict::Missing(why) => Some(format!("  {why}")),
+        _ => None,
+    };
+    section("by heart, and wrong", false, &missing);
+    section("by heart, wrong at first, fixed since", true, &missing);
+    section("by heart, nothing here can confirm it", false, &|verdict| (*verdict == Verdict::Open).then(String::new));
+    let holds = report.findings.iter().filter(|finding| matches!(finding.check, Some(Verdict::Holds(_)))).count();
+    println!("\n  by heart, and right: {holds}\n");
+}
+
+fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
+    let path = file.canonicalize().with_context(|| format!("cannot read {}", file.display()))?;
+    let relative = path.strip_prefix(repo).context("the file is outside the repository")?.to_string_lossy().into_owned();
+    let code = std::fs::read_to_string(&path)?;
+    let mut claims: BTreeMap<claim::Claim, Finding> = BTreeMap::new();
+    for report in reports(repo, &Which { session: None, all: true })?.into_iter().rev() {
+        for finding in report.findings {
+            // Claims are traced at their first use, which may be another file.
+            claims.entry(finding.traced.claim.clone()).or_insert(finding);
+        }
+    }
+    let color = std::io::stdout().is_terminal();
+    for line in code.lines() {
+        let own: Vec<_> = claim::claims(&relative, line).into_iter().filter_map(|claim| claims.get(&claim)).collect();
+        let found = own.iter().filter(|finding| holds(line, &finding.traced.claim.text)).max_by_key(|finding| match (&finding.traced.origin, &finding.check) {
+            (_, Some(Verdict::Missing(_))) => 3,
+            (Origin::Heart, _) => 2,
+            _ => 1,
+        });
+        let (mark, paint) = match found.map(|finding| (&finding.traced.origin, &finding.check)) {
+            Some((Origin::Heart, Some(Verdict::Missing(why)))) => (format!("heart, {why}"), "31"),
+            Some((Origin::Heart, Some(Verdict::Holds(place)))) => (format!("heart, in {place}"), "32"),
+            Some((Origin::Heart, _)) => ("heart".to_owned(), "33"),
+            Some((Origin::Told, _)) => ("told".to_owned(), "36"),
+            Some((Origin::Read { source, .. }, _)) => (source.clone(), "2"),
+            None => (String::new(), "0"),
+        };
+        let mark: String = mark.chars().take(30).collect();
+        if color { println!("\x1b[{paint}m{mark:<30}\x1b[0m | {line}") } else { println!("{mark:<30} | {line}") }
+    }
+    Ok(())
+}
+
+/// Reads a stop hook's payload and answers in the shape Claude Code expects.
+fn gate(repo: &Path, payload: &str) -> anyhow::Result<()> {
+    let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
+    // Already sent back once: let the agent finish instead of looping.
+    if payload["stop_hook_active"] == true {
+        return Ok(());
+    }
+    let Some(file) = payload["transcript_path"].as_str().map(PathBuf::from) else { return Ok(()) };
+    let codex = file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("rollout-"));
+    let session = if codex { agent_sessions::parse::codex(&file)? } else { agent_sessions::parse::claude(&file)? };
+    let Some(report) = report(&session, repo, &instructions(repo), &declared_in(repo)) else { return Ok(()) };
+    let mut reports = [report];
+    verify(&mut reports, repo);
+    let lines: Vec<String> = wrong(&reports[0]).map(|(item, why)| format!("- {} in {}: {why}", name(item), item.file)).collect();
+    if !lines.is_empty() {
+        let reason = format!("You wrote these from memory and the installed code disagrees. Look each one up, then fix it:\n{}", lines.join("\n"));
+        println!("{}", serde_json::json!({ "decision": "block", "reason": reason }));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claim::{Claim, Class};
+
+    #[test]
+    fn a_mistake_that_left_the_file_no_longer_stands() {
+        let repo = tempfile::tempdir().unwrap();
+        let item = Traced { claim: Claim::of(Class::Symbol, "eq", "orm/core"), file: "a.ts".into(), origin: Origin::Heart };
+        assert!(!standing(repo.path(), &item), "a deleted file claims nothing");
+        std::fs::write(repo.path().join("a.ts"), "import { eq, table } from 'orm/core';").unwrap();
+        assert!(standing(repo.path(), &item));
+        std::fs::write(repo.path().join("a.ts"), "import { eq } from 'orm';\nimport { table } from 'orm/core';").unwrap();
+        assert!(!standing(repo.path(), &item));
+    }
+}
