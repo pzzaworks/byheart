@@ -1,5 +1,6 @@
 //! byheart: which parts of an agent's code it read, and which it remembered.
 
+mod calls;
 mod claim;
 mod exports;
 mod origin;
@@ -16,7 +17,8 @@ use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 
-use origin::{Origin, Traced, holds, instructions, relative, trace};
+use calls::{Misfit, misfits, wrote};
+use origin::{Origin, Traced, holds, instructions, relative, trace, written};
 use verify::{Installed, Verdict, declared_in};
 
 #[derive(Parser)]
@@ -96,12 +98,16 @@ struct Report {
     session: String,
     at: Option<String>,
     findings: Vec<Finding>,
+    /// Calls that do not fit the installed package, still in the code.
+    misfits: Vec<Misfit>,
+    #[serde(skip)]
+    wrote: BTreeMap<String, String>,
 }
 
 fn report(session: &Session, repo: &Path, told: &[String], own: &HashSet<String>) -> Option<Report> {
     let findings: Vec<Finding> = trace(session, repo, told, own).into_iter().map(|traced| Finding { traced, check: None, mended: false }).collect();
     let at = session.events.iter().rev().find_map(|event| event.at.clone());
-    (!findings.is_empty()).then(|| Report { agent: session.agent.clone(), session: session.id.clone(), at, findings })
+    (!findings.is_empty()).then(|| Report { agent: session.agent.clone(), session: session.id.clone(), at, findings, misfits: Vec::new(), wrote: written(session, repo) })
 }
 
 /// Whether the file still says what the agent once wrote there.
@@ -109,7 +115,7 @@ fn standing(repo: &Path, item: &Traced) -> bool {
     std::fs::read_to_string(repo.join(&item.file)).is_ok_and(|code| claim::claims(&item.file, &code).contains(&item.claim))
 }
 
-fn verify(reports: &mut [Report], repo: &Path) {
+fn verify(reports: &mut [Report], repo: &Path, own: &HashSet<String>) {
     let mut installed = Installed::new(repo);
     for finding in reports.iter_mut().flat_map(|report| &mut report.findings) {
         if finding.traced.origin == Origin::Heart {
@@ -117,6 +123,11 @@ fn verify(reports: &mut [Report], repo: &Path) {
             finding.mended = matches!(check, Verdict::Missing(_)) && !standing(repo, &finding.traced);
             finding.check = Some(check);
         }
+    }
+    let files: HashSet<&str> = reports.iter().flat_map(|report| report.wrote.keys().map(String::as_str)).collect();
+    let found = misfits(repo, &files, own, &mut installed);
+    for report in reports.iter_mut() {
+        report.misfits = found.iter().filter(|misfit| report.wrote.get(&misfit.file).is_some_and(|added| wrote(added, repo, misfit))).cloned().collect();
     }
 }
 
@@ -133,7 +144,7 @@ fn reports(repo: &Path, which: &Which) -> anyhow::Result<Vec<Report>> {
     if found.is_empty() {
         bail!("no readable session wrote code to {}", repo.display());
     }
-    verify(&mut found, repo);
+    verify(&mut found, repo, &own);
     Ok(found)
 }
 
@@ -195,6 +206,10 @@ fn main() -> anyhow::Result<ExitCode> {
                 println!("{}: {}: {why}", item.file, name(item));
                 clean = false;
             }
+            for misfit in found.iter().flat_map(|report| &report.misfits) {
+                println!("{}:{}: {}: {}", misfit.file, misfit.line, misfit.name, misfit.why);
+                clean = false;
+            }
             return Ok(if clean { ExitCode::SUCCESS } else { ExitCode::FAILURE });
         }
         Command::Blame { file } => blame(&repo, &file)?,
@@ -233,8 +248,20 @@ fn print(report: &Report) {
         _ => None,
     };
     section("by heart, and wrong", false, &missing);
+    if !report.misfits.is_empty() {
+        println!("\n  called in a way the installed package does not take ({})", report.misfits.len());
+        report.misfits.iter().for_each(|misfit| println!("    {}  {}:{}  {}", misfit.name, misfit.file, misfit.line, misfit.why));
+    }
     section("by heart, wrong at first, fixed since", true, &missing);
-    section("by heart, nothing here can confirm it", false, &|verdict| (*verdict == Verdict::Open).then(String::new));
+    // What nobody looked up and nobody ran deserves your eyes first.
+    let open = |ran: bool| move |finding: &Finding| finding.check == Some(Verdict::Open) && finding.traced.ran == ran;
+    for (title, wanted) in [("by heart, not confirmed, and nothing ran after it was written", open(false)), ("by heart, not confirmed, and something ran after it", open(true))] {
+        let rows: Vec<&Finding> = report.findings.iter().filter(|finding| !finding.mended && wanted(finding)).collect();
+        if !rows.is_empty() {
+            println!("\n  {title} ({})", rows.len());
+            rows.iter().for_each(|finding| println!("    {}  {}", name(&finding.traced), finding.traced.file));
+        }
+    }
     let holds = report.findings.iter().filter(|finding| matches!(finding.check, Some(Verdict::Holds(_)))).count();
     println!("\n  by heart, and right: {holds}\n");
 }
@@ -306,7 +333,7 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
         let Some(file) = relative(&repo, &cwd, &path) else { continue };
         let mut installed = Installed::new(&repo);
         for claim in claim::claims(&file, &added) {
-            let item = Traced { claim, file: file.clone(), origin: Origin::Heart };
+            let item = Traced { claim, file: file.clone(), origin: Origin::Heart, ran: false };
             let sure = item.claim.class == claim::Class::Symbol && claim::language(&file) == Some(claim::Language::Script);
             if !sure || !standing(&repo, &item) {
                 continue;
@@ -340,13 +367,15 @@ fn gate(repo: Option<&Path>, payload: &str) -> anyhow::Result<()> {
     // the project. The session began in the project itself.
     let repo = repo.or(session.cwd.as_deref()).unwrap_or(Path::new(".")).canonicalize().context("the session's folder")?;
     let repo = repo.as_path();
-    let Some(report) = report(&session, repo, &instructions(repo), &declared_in(repo)) else { return Ok(()) };
+    let own = declared_in(repo);
+    let Some(report) = report(&session, repo, &instructions(repo), &own) else { return Ok(()) };
     let mut reports = [report];
-    verify(&mut reports, repo);
+    verify(&mut reports, repo, &own);
     let installed = Installed::new(repo);
-    let lines: Vec<String> = wrong(&reports[0]).map(|(item, why)| finding(item, why, &installed)).collect();
+    let mut lines: Vec<String> = wrong(&reports[0]).map(|(item, why)| finding(item, why, &installed)).collect();
+    lines.extend(reports[0].misfits.iter().map(|misfit| format!("- {} in {}:{}: {}", misfit.name, misfit.file, misfit.line, misfit.why)));
     if !lines.is_empty() {
-        let reason = format!("You wrote these from memory and the installed code disagrees. Look each one up, then fix it:\n{}", lines.join("\n"));
+        let reason = format!("The installed packages disagree with what you wrote. Look each one up, then fix it:\n{}", lines.join("\n"));
         println!("{}", serde_json::json!({ "decision": "block", "reason": reason }));
     }
     Ok(())
@@ -360,7 +389,7 @@ mod tests {
     #[test]
     fn a_mistake_that_left_the_file_no_longer_stands() {
         let repo = tempfile::tempdir().unwrap();
-        let item = Traced { claim: Claim::of(Class::Symbol, "eq", "orm/core"), file: "a.ts".into(), origin: Origin::Heart };
+        let item = Traced { claim: Claim::of(Class::Symbol, "eq", "orm/core"), file: "a.ts".into(), origin: Origin::Heart, ran: false };
         assert!(!standing(repo.path(), &item), "a deleted file claims nothing");
         std::fs::write(repo.path().join("a.ts"), "import { eq, table } from 'orm/core';").unwrap();
         assert!(standing(repo.path(), &item));

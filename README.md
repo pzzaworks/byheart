@@ -27,6 +27,16 @@ $ byheart audit
 
 Real output, shortened, from the [order service experiment](#results). The name exists in Hono, but not at that import path, so the server did not start.
 
+It also catches the call that runs and does the wrong thing:
+
+```text
+  called in a way the installed package does not take (2)
+    CORSOptions  server.mjs:7  Object literal may only specify known properties, but 'origins' does not exist in type 'CORSOptions'. Did you mean to write 'origin'?
+    object  server.mjs:8  Expected 0-2 arguments, but got 4
+```
+
+Real output, shortened, from a file written to be wrong. Hono takes `origins` without a word and then allows every site.
+
 ## Contents
 
 - [Why Byheart](#why-byheart)
@@ -53,6 +63,8 @@ The transcript knows the difference: it holds everything the agent read before i
 
 - **Three origins.** Every package, imported name, method and version in the written code is *read* (it appeared in a file, a search result or command output), *told* (it was in your prompt or instructions) or *by heart*.
 - **Checks the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path.
+- **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too.
+- **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
 - **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code.
@@ -98,7 +110,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 | --- | --- |
 | `byheart audit` | Counts the claims of the newest session by origin and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
-| `byheart check` | Exits with 1 when something written by heart is not in the installed code |
+| `byheart check` | Exits with 1 when something written by heart is not in the installed code, or a call does not fit it |
 | `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
 | `byheart nudge --agent <name>` | The hook that answers after each edit |
 | `byheart gate` | The same check as a stop hook |
@@ -138,6 +150,7 @@ For an agent without a readable log, have it run `byheart hook --agent <name>` a
 2. **Collect the claims.** Every package, imported name, method and version in the code the agent wrote.
 3. **Find the origin.** A claim is *read* or *told* only when it was there before the code was written. Otherwise it is *by heart*.
 4. **Check the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path.
+5. **Check the calls.** `tsc` from the project, or from your path, reads the files the agent wrote. Only errors about installed packages, on lines the agent wrote, are reported. Nothing is built and nothing in the project changes.
 
 ## Results
 
@@ -157,7 +170,7 @@ With the hooks of `byheart init`, Claude Code with Haiku wrote the service again
 
 Use Byheart when an agent writes against libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-Run it where the packages are installed, or there is nothing to check against. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
+Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

@@ -34,7 +34,17 @@ pub struct Traced {
     pub file: String,
     #[serde(flatten)]
     pub origin: Origin,
+    /// Whether a program or a test ran without an error after it was written.
+    pub ran: bool,
 }
+
+// A test, a build, a script or a request, whatever starts it.
+static RUNS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)(?:^|[;&|(]|\b(?:npx|exec|run|env|time|timeout \d+)\s)\s*(?:\w+=\S*\s+)*(?:(?:npm|pnpm|yarn|bun|deno)\s+(?:run\s+)?(?:test|start|dev|build|check|typecheck)|(?:node|tsx|ts-node|bun|deno|python3?|uv run|ruby|php)\s+[^-\s]|(?:node|bun|deno)\s+--?(?:test|e)|cargo\s+(?:test|run|build|check|clippy|nextest)|go\s+(?:test|run|build|vet)|tsc\b|vitest\b|jest\b|pytest\b|playwright\b|mocha\b|make\b|curl\s)",
+    )
+    .expect("a valid pattern")
+});
 
 fn word_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
@@ -155,7 +165,8 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
     let mut calls: BTreeMap<&str, String> = BTreeMap::new();
     let mut mine: HashSet<String> = HashSet::new();
     let mut known: BTreeSet<Claim> = BTreeSet::new();
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, Traced)> = Vec::new();
+    let mut last_run = None;
     for (at, event) in session.events.iter().enumerate() {
         match &event.kind {
             EventKind::User(text) => seen.push(Seen { text, source: None, faded: false }),
@@ -175,7 +186,16 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
                     continue;
                 }
                 for action in done {
-                    let Action::Write { path, added, removed } = action else { continue };
+                    let (path, added, removed) = match action {
+                        Action::Write { path, added, removed } => (path, added, removed),
+                        Action::Shell { command } => {
+                            if RUNS.is_match(&command) && session.result_of(at).is_some_and(|(_, error)| !error) {
+                                last_run = Some(at);
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    };
                     let Some(file) = relative(repo, cwd, &path) else { continue };
                     mine.extend(declared(&added).map(str::to_owned));
                     let before = claims(&file, &removed);
@@ -192,14 +212,33 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
                             Some(_) => Origin::Told,
                             None => Origin::Heart,
                         };
-                        out.push(Traced { claim, file: file.clone(), origin });
+                        out.push((at, Traced { claim, file: file.clone(), origin, ran: false }));
                     }
                 }
             }
         }
     }
     // A name may be used in one file before the agent defines it in the next.
-    out.retain(|item| !matches!(item.claim.class, Class::Method) || !mine.contains(&item.claim.text));
+    out.retain(|(_, item)| !matches!(item.claim.class, Class::Method) || !mine.contains(&item.claim.text));
+    // A script may write a file and run it in one go.
+    out.into_iter().map(|(at, item)| Traced { ran: last_run.is_some_and(|run| run >= at), ..item }).collect()
+}
+
+/// Everything a session wrote, by file.
+pub fn written(session: &Session, repo: &Path) -> BTreeMap<String, String> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for (at, event) in session.events.iter().enumerate() {
+        let EventKind::Call { name, input, .. } = &event.kind else { continue };
+        let cwd = session.cwd_at(at).map_or(repo, PathBuf::as_path);
+        for action in actions(name, input) {
+            let Action::Write { path, added, .. } = action else { continue };
+            if let Some(file) = relative(repo, cwd, &path) {
+                let all = out.entry(file).or_default();
+                all.push_str(&added);
+                all.push('\n');
+            }
+        }
+    }
     out
 }
 
@@ -242,6 +281,21 @@ mod tests {
         assert_eq!(found["hono"], Origin::Told);
         assert_eq!(found["ky"], Origin::Heart);
         assert_eq!(found["Hono"], Origin::Heart, "naming a package does not name its exports");
+    }
+
+    #[test]
+    fn what_ran_after_the_write_is_told_from_what_did_not() {
+        let run = |id: &str, command: &str, error| {
+            [EventKind::Call { id: id.into(), name: "Bash".into(), input: json!({ "command": command }) }, EventKind::Result { call: id.into(), text: String::new(), error }]
+        };
+        let ran = |kinds: Vec<EventKind>| trace(&session(kinds), Path::new("/r"), &[], &HashSet::new()).into_iter().map(|item| (item.claim.text, item.ran)).collect::<BTreeMap<_, _>>();
+        let [test, passed] = run("1", "cd web && pnpm test", false);
+        let found = ran(vec![write("/r/a.ts", "import ky from 'ky';"), test, passed, write("/r/b.ts", "import got from 'got';")]);
+        assert_eq!((found["ky"], found["got"]), (true, false));
+        for (command, error) in [("pnpm test", true), ("git status", false), ("npm install node", false)] {
+            let [call, result] = run("1", command, error);
+            assert!(!ran(vec![write("/r/a.ts", "import ky from 'ky';"), call, result])["ky"], "{command}");
+        }
     }
 
     #[test]

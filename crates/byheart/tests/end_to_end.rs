@@ -80,3 +80,28 @@ fn a_name_from_the_wrong_path_is_found_and_sent_back_once() {
     assert!(byheart(home.path(), &repo, &["check"], "").status.success(), "a mended mistake is no longer wrong");
     assert!(byheart(home.path(), &repo, &["gate"], &payload(false)).stdout.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_call_the_package_does_not_take_is_sent_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let repo = repo.path().canonicalize().unwrap();
+    let (package, bin) = (repo.join("node_modules/tiny"), repo.join("node_modules/.bin"));
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(package.join("index.d.ts"), "export declare function start(options: Options): void;\nexport interface Options { port: number }\n").unwrap();
+    // Says what the real compiler says about this file, and about a line that is not the agent's.
+    let says = "a.mjs(2,9): error TS2353: Object literal may only specify known properties, and 'prot' does not exist in type 'Options'.\na.mjs(3,9): error TS2353: Object literal may only specify known properties, and 'pot' does not exist in type 'Options'.";
+    std::fs::write(bin.join("tsc"), format!("#!/bin/sh\ncat <<'EOF'\n{says}\nEOF\nexit 2\n")).unwrap();
+    std::fs::set_permissions(bin.join("tsc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let code = "import { start } from 'tiny';\nstart({ prot: 1 });\n";
+    std::fs::write(repo.join("a.mjs"), format!("{code}start({{ pot: 1 }});\n")).unwrap();
+    let transcript = home.path().join("one.jsonl");
+    let write = json!({ "type": "assistant", "cwd": repo, "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "w", "name": "Write", "input": { "file_path": repo.join("a.mjs"), "content": code } }] } });
+    std::fs::write(&transcript, write.to_string()).unwrap();
+    let payload = json!({ "cwd": repo, "transcript_path": transcript }).to_string();
+    let answer: Value = serde_json::from_slice(&byheart(home.path(), &repo, &["gate"], &payload).stdout).unwrap();
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(reason.contains("Options in a.mjs:2") && reason.contains("'prot'") && !reason.contains("'pot'"), "{reason}");
+}

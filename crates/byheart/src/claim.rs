@@ -138,7 +138,9 @@ const COMMON: &[&str] = &[
 
 /// The package part of an import specifier; `None` for the project's own.
 pub fn package(specifier: &str) -> Option<&str> {
-    let own = specifier.starts_with(['.', '/', '#', '~', '$']) || specifier.starts_with("@/") || specifier.contains(':');
+    // A guide may show Go code in a string.
+    let go = ["github.com/", "golang.org/", "gopkg.in/"].iter().any(|host| specifier.starts_with(host));
+    let own = go || specifier.starts_with(['.', '/', '#', '~', '$']) || specifier.starts_with("@/") || specifier.contains(':');
     let end = if specifier.starts_with('@') {
         specifier.match_indices('/').nth(1).map(|(at, _)| at)
     } else {

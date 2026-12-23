@@ -82,6 +82,14 @@ impl Installed {
         }
     }
 
+    /// Whether a package that this file imports mentions the name.
+    pub fn has(&mut self, name: &str, file: &str, code: &str) -> bool {
+        let Some(language) = language(file) else { return false };
+        let used = claims(file, code).into_iter().filter(|claim| claim.class == Class::Package);
+        let dirs: Vec<PathBuf> = used.filter_map(|claim| self.package(language, &claim.text, file)?).collect();
+        matches!(self.name_in(name, &dirs), Verdict::Holds(_))
+    }
+
     /// Where a name that is not exported really is, or what it may be called.
     pub fn hint(&self, item: &Traced) -> Option<String> {
         let of = item.claim.of.as_deref().filter(|_| item.claim.class == Class::Symbol && language(&item.file) == Some(Language::Script))?;
@@ -216,7 +224,9 @@ fn registry(name: &str, version: &str) -> Option<PathBuf> {
 /// Every name the repository's own code declares.
 pub fn declared_in(repo: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    for entry in WalkBuilder::new(repo).build().filter_map(Result::ok) {
+    // A new project may not ignore its packages yet, and those are not its own code.
+    let packages = |name: &std::ffi::OsStr| ["node_modules", ".venv", "venv", "target"].iter().any(|dir| name == *dir);
+    for entry in WalkBuilder::new(repo).filter_entry(move |entry| !packages(entry.file_name())).build().filter_map(Result::ok) {
         let path = entry.path().to_string_lossy().into_owned();
         if !entry.path().is_file() || matches!(language(&path), None | Some(Language::Config)) {
             continue;
@@ -235,7 +245,7 @@ mod tests {
     use crate::origin::Origin;
 
     fn item(class: Class, text: &str, of: Option<&str>, file: &str) -> Traced {
-        Traced { claim: Claim { class, text: text.into(), of: of.map(Into::into) }, file: file.into(), origin: Origin::Heart }
+        Traced { claim: Claim { class, text: text.into(), of: of.map(Into::into) }, file: file.into(), origin: Origin::Heart, ran: false }
     }
 
     #[test]
@@ -253,6 +263,15 @@ mod tests {
         assert_eq!(installed.check(&item(Class::Version, "^4.0.0", Some("hono"), "package.json")), Verdict::Holds("hono 4.6.1".into()));
         assert_eq!(installed.check(&item(Class::Version, "^3.0.0", Some("hono"), "package.json")), Verdict::Missing("hono 4.6.1 is installed".into()));
         assert_eq!(installed.check(&item(Class::Url, "https://a.dev/x", None, "src/a.ts")), Verdict::Open);
+    }
+
+    #[test]
+    fn installed_code_is_never_the_projects_own() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("node_modules/hono")).unwrap();
+        std::fs::write(repo.path().join("node_modules/hono/index.js"), "function serve() {}").unwrap();
+        std::fs::write(repo.path().join("a.js"), "function mine() {}").unwrap();
+        assert_eq!(declared_in(repo.path()), HashSet::from(["mine".to_owned()]), "without a .gitignore too");
     }
 
     #[test]
