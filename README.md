@@ -72,11 +72,25 @@ The transcript knows the difference: it holds everything the agent read before i
 
 ## Installation
 
-You need Rust 1.90 or newer:
+With Node.js 20 or newer, on macOS or Linux:
+
+```bash
+npm install -g @pzzaworks/byheart
+```
+
+With Homebrew:
+
+```bash
+brew install pzzaworks/tap/byheart
+```
+
+Or with Rust 1.90 or newer:
 
 ```bash
 cargo install byheart
 ```
+
+To try it once, `npx @pzzaworks/byheart init` is enough.
 
 The crate is on [crates.io](https://crates.io/crates/byheart).
 
@@ -108,7 +122,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart audit` | Counts the claims of the newest session by origin and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON |
+| `byheart audit` | Counts the claims of the newest session by origin and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when something written by heart is not in the installed code, or a call does not fit it |
 | `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
@@ -117,6 +131,20 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
 `--repo <path>` looks at another repository than the current folder.
+
+### In a pull request
+
+Show reviewers which lines nobody looked up:
+
+```bash
+byheart audit --markdown | gh pr comment --body-file -
+```
+
+With [Unsaid](https://github.com/pzzaworks/unsaid), the comment also lists what the agent decided without being asked:
+
+```bash
+{ unsaid review --markdown; byheart audit --markdown; } | gh pr comment --body-file -
+```
 
 ### Set up your agents
 

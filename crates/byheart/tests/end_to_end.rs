@@ -44,6 +44,10 @@ fn a_name_from_the_wrong_path_is_found_and_sent_back_once() {
     let audit: Value = serde_json::from_slice(&audit.stdout).unwrap();
     assert!(audit[0]["findings"].as_array().unwrap().iter().all(|finding| finding["origin"] == "heart"), "{audit}");
 
+    let page = byheart(home.path(), &repo, &["audit", "--markdown"], "");
+    let page = String::from_utf8_lossy(&page.stdout).into_owned();
+    assert!(page.contains("| `symbol finish (tiny/extra)` | `a.mjs` | not exported by tiny/extra |"), "{page}");
+
     let check = byheart(home.path(), &repo, &["check"], "");
     let said = String::from_utf8_lossy(&check.stdout).into_owned();
     assert_eq!(check.status.code(), Some(1));

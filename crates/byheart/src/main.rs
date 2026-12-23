@@ -49,6 +49,9 @@ enum Command {
         which: Which,
         #[arg(long)]
         json: bool,
+        /// Print Markdown, for a pull request.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
     },
     /// Show a file with the origin of every claim beside its line.
     Blame { file: PathBuf },
@@ -191,10 +194,12 @@ fn main() -> anyhow::Result<ExitCode> {
     let repo = cli.repo.unwrap_or_else(|| ".".into());
     let repo = repo.canonicalize().with_context(|| format!("{} is not a folder", repo.display()))?;
     match cli.command {
-        Command::Audit { which, json } => {
+        Command::Audit { which, json, markdown } => {
             let found = reports(&repo, &which)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&found)?);
+            } else if markdown {
+                print!("{}", page(&found));
             } else {
                 found.iter().for_each(print);
             }
@@ -217,6 +222,25 @@ fn main() -> anyhow::Result<ExitCode> {
         Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The audit for the people who read the pull request.
+fn page(reports: &[Report]) -> String {
+    let cell = |text: &str| text.replace('|', "\\|").replace('`', "'");
+    let count = |test: fn(&Origin) -> bool| reports.iter().flat_map(|report| &report.findings).filter(|finding| test(&finding.traced.origin)).count();
+    let (heart, all) = (count(|origin| *origin == Origin::Heart), count(|_| true));
+    let mut out = format!("### What the agent wrote from memory\n\n{heart} of {all} imports, methods and versions were not looked up.\n");
+    let mut table = |title: &str, rows: Vec<String>| {
+        if !rows.is_empty() {
+            out.push_str(&format!("\n**{title}**\n\n| What | Where | |\n| --- | --- | --- |\n{}", rows.concat()));
+        }
+    };
+    let mut bad: Vec<String> = reports.iter().flat_map(wrong).map(|(item, why)| format!("| `{}` | `{}` | {} |\n", cell(&name(item)), cell(&item.file), cell(why))).collect();
+    bad.extend(reports.iter().flat_map(|report| &report.misfits).map(|misfit| format!("| `{}` | `{}:{}` | {} |\n", cell(&misfit.name), cell(&misfit.file), misfit.line, cell(&misfit.why))));
+    table("Does not match the installed packages", bad);
+    let open = reports.iter().flat_map(|report| &report.findings).filter(|finding| finding.check == Some(Verdict::Open) && !finding.traced.ran);
+    table("Read these first: not confirmed, and nothing ran after they were written", open.map(|finding| format!("| `{}` | `{}` | |\n", cell(&name(&finding.traced)), cell(&finding.traced.file))).collect());
+    out + "\n<sub>From the session's log, by [Byheart](https://byheart.pzza.works)</sub>\n"
 }
 
 fn print(report: &Report) {

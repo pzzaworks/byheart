@@ -1,0 +1,32 @@
+{
+  "name": "@pzzaworks/byheart",
+  "version": "0.0.0",
+  "description": "Tells code an agent looked up from code it wrote from memory, and checks the memory against installed packages",
+  "license": "MIT",
+  "homepage": "https://byheart.pzza.works",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pzzaworks/byheart.git"
+  },
+  "type": "module",
+  "bin": {
+    "byheart": "run.mjs"
+  },
+  "files": [
+    "run.mjs"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "ai-agents",
+    "coding-agent",
+    "claude-code",
+    "codex",
+    "cli"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "checksums": {}
+}
