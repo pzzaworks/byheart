@@ -190,9 +190,11 @@ Claude Code with Haiku and OpenCode with GLM 5.3 Flash each wrote the same small
 
 The three wrong ones were all a real name imported from the wrong path, and two of the six servers did not start because of it. With releases from years ago, six more runs read 129 of 190 claims and got nothing wrong from memory.
 
-That is twelve runs of one task with two small models. Holding means the name exists, not that it does what the agent believes, and a method is only ever *found* or *not decided*. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
+That is twelve runs of one task with two small models. Holding means the name exists, not that it does what the agent believes, and in these runs a method was only *found* or *not decided*. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
 
-With the hooks of `byheart init`, Claude Code with Haiku wrote the service again. Without hooks, 3 of 8 servers did not start because of a wrong import. With them, all 9 got past their imports. The hint spoke up in two of the nine, and the agent fixed both. That is a small sample, but it is the mistake the hint is made for.
+With the hooks of `byheart init`, Claude Code with Haiku wrote the service again. Without hooks, 3 of 8 servers did not start because of a wrong import. With them, all 9 got past their imports. The hint spoke up in two of the nine, and the agent fixed both. That is a small sample, but it is the mistake the hint is made for. Full write-up: [A whisper after the edit](https://byheart.pzza.works/research/a-whisper).
+
+In 30 short sessions, each about one package in a TypeScript project, the agent looked at the installed packages first and got no package name wrong. The hooks ran in 15 of them and said nothing, so expect no difference on work like that. Full write-up: [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes).
 
 ## When to use it
 
@@ -203,7 +205,7 @@ Run it where the packages are installed, or there is nothing to check against. C
 ## Documentation
 
 - [Guide](https://byheart.pzza.works/guide): every command, and the settings for each agent
-- [Off book](https://byheart.pzza.works/research/off-book): the experiment behind the results
+- [Off book](https://byheart.pzza.works/research/off-book), [A whisper after the edit](https://byheart.pzza.works/research/a-whisper) and [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes): the experiments behind the results
 
 ## Development
 
