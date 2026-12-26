@@ -1,7 +1,7 @@
 //! Where a claim came from: something the agent read, something it was told,
 //! or nothing at all, which leaves the model's memory.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -9,7 +9,8 @@ use agent_sessions::{Action, EventKind, Session, actions};
 use regex::Regex;
 use serde::Serialize;
 
-use crate::claim::{Claim, Class, claims};
+use crate::claim::{Claim, Class, claims, language, placed};
+use crate::own::owns;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "origin", rename_all = "lowercase")]
@@ -32,6 +33,9 @@ pub struct Traced {
     pub claim: Claim,
     /// The first file it was written to, from the repository root.
     pub file: String,
+    /// The other files it was written to.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<String>,
     #[serde(flatten)]
     pub origin: Origin,
     /// Whether a program or a test ran without an error after it was written.
@@ -149,11 +153,18 @@ static DECLARED: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Names a piece of code defines itself.
 pub fn declared(code: &str) -> impl Iterator<Item = &str> {
-    DECLARED.captures_iter(code).filter_map(|hit| (1..=3).find_map(|at| hit.get(at))).map(|name| name.as_str())
+    // `import { type Plugin } from 'x'` and `import type React from 'x'` name
+    // something from elsewhere.
+    let imported = |hit: &regex::Captures, end: usize| {
+        let next = code[end..].trim_start();
+        hit[0].starts_with("type") && (next.starts_with([',', '}']) || next.starts_with("as ") || next.starts_with("from "))
+    };
+    DECLARED.captures_iter(code).filter_map(move |hit| (1..=3).find_map(|at| hit.get(at)).filter(|name| !imported(&hit, name.end()))).map(|name| name.as_str())
 }
 
 /// Every claim a session wrote into `repo`, with the origin of its first use.
-pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<String>) -> Vec<Traced> {
+/// `own` knows the names the repository's code declares.
+pub fn trace(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str) -> bool) -> Vec<Traced> {
     // What the context held so far: text, where it came from, and whether a
     // compaction has passed since.
     struct Seen<'a> {
@@ -164,8 +175,10 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
     let mut seen: Vec<Seen> = told.iter().map(|text| Seen { text, source: None, faded: false }).collect();
     let mut calls: BTreeMap<&str, String> = BTreeMap::new();
     let mut mine: HashSet<String> = HashSet::new();
-    let mut known: BTreeSet<Claim> = BTreeSet::new();
+    let mut known: BTreeMap<Claim, usize> = BTreeMap::new();
     let mut out: Vec<(usize, Traced)> = Vec::new();
+    let mut current: HashMap<String, Vec<(Claim, String)>> = HashMap::new();
+    let mut owned: HashMap<(PathBuf, String), bool> = HashMap::new();
     let mut last_run = None;
     for (at, event) in session.events.iter().enumerate() {
         match &event.kind {
@@ -199,10 +212,36 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
                     let Some(file) = relative(repo, cwd, &path) else { continue };
                     mine.extend(declared(&added).map(str::to_owned));
                     let before = claims(&file, &removed);
-                    for claim in claims(&file, &added) {
+                    let mut new = claims(&file, &added);
+                    // An edit inside a long import shows a name without its package.
+                    let now = current.entry(file.clone()).or_insert_with(|| imported(repo, &file));
+                    let has = |text: &str, line: &str| text.lines().any(|own| own.trim() == line);
+                    let inside: Vec<Claim> = now.iter().filter(|(claim, line)| has(&added, line) && !has(&removed, line) && !new.iter().any(|other| other.text == claim.text)).map(|(claim, _)| claim.clone()).collect();
+                    new.extend(inside);
+                    for claim in new {
                         // An edit that repeats a line did not claim it anew.
-                        let ours = matches!(claim.class, Class::Method | Class::Symbol) && (mine.contains(&claim.text) || own.contains(&claim.text));
-                        if before.contains(&claim) || ours || !known.insert(claim.clone()) {
+                        let ours = claim.class == Class::Method && (mine.contains(&claim.text) || own(&claim.text));
+                        if before.contains(&claim) || ours {
+                            continue;
+                        }
+                        if let Some(first) = known.get(&claim) {
+                            let first = &mut out[*first].1;
+                            if first.file != file && !first.also.contains(&file) {
+                                first.also.push(file.clone());
+                            }
+                            continue;
+                        }
+                        // An import that leads into the project says nothing about the world.
+                        let path = match claim.class {
+                            Class::Package | Class::Entry => Some(&claim.text),
+                            Class::Symbol => claim.of.as_ref(),
+                            _ => None,
+                        };
+                        let ours = path.is_some_and(|path| {
+                            let folder = Path::new(&file).parent().unwrap_or(Path::new("")).to_path_buf();
+                            *owned.entry((folder, path.clone())).or_insert_with(|| language(&file).is_some_and(|language| owns(repo, language, path, &file)))
+                        });
+                        if ours {
                             continue;
                         }
                         // The newest sighting wins, a sighting still in view first.
@@ -212,7 +251,8 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
                             Some(_) => Origin::Told,
                             None => Origin::Heart,
                         };
-                        out.push((at, Traced { claim, file: file.clone(), origin, ran: false }));
+                        known.insert(claim.clone(), out.len());
+                        out.push((at, Traced { claim, file: file.clone(), also: Vec::new(), origin, ran: false }));
                     }
                 }
             }
@@ -222,6 +262,13 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: &HashSet<Stri
     out.retain(|(_, item)| !matches!(item.claim.class, Class::Method) || !mine.contains(&item.claim.text));
     // A script may write a file and run it in one go.
     out.into_iter().map(|(at, item)| Traced { ran: last_run.is_some_and(|run| run >= at), ..item }).collect()
+}
+
+/// The names a file imports now, each with its line.
+fn imported(repo: &Path, file: &str) -> Vec<(Claim, String)> {
+    let code = std::fs::read_to_string(repo.join(file)).unwrap_or_default();
+    let lines: Vec<&str> = code.lines().map(str::trim).collect();
+    placed(file, &code).into_iter().filter(|(claim, _)| claim.class == Class::Symbol).filter_map(|(claim, line)| Some((claim, (*lines.get(line - 1)?).to_owned()))).collect()
 }
 
 /// Everything a session wrote, by file.
@@ -265,7 +312,16 @@ mod tests {
     }
 
     fn origins(session: &Session) -> BTreeMap<String, Origin> {
-        trace(session, Path::new("/r"), &[], &HashSet::new()).into_iter().map(|item| (item.claim.text, item.origin)).collect()
+        trace(session, Path::new("/r"), &[], |_| false).into_iter().map(|item| (item.claim.text, item.origin)).collect()
+    }
+
+    #[test]
+    fn an_imported_type_is_not_declared_here() {
+        let code = "import { z, type Infer, type Input as In } from 'zod';\nimport type React from 'react';\nimport {\n  type Last\n} from 'x';\ntype Mine = 1;\nexport type Box<T> = T;\n";
+        assert_eq!(declared(code).collect::<Vec<_>>(), ["Mine", "Box"]);
+        assert_eq!(declared("type Walker struct {\n}\ntrait A {\n    type Item;\n}\n").collect::<Vec<_>>(), ["Walker", "A", "Item"]);
+        let found = origins(&session(vec![write("/r/a.ts", "import { z, type Infer } from 'zod';")]));
+        assert_eq!(found["Infer"], Origin::Heart);
     }
 
     #[test]
@@ -288,7 +344,7 @@ mod tests {
         let run = |id: &str, command: &str, error| {
             [EventKind::Call { id: id.into(), name: "Bash".into(), input: json!({ "command": command }) }, EventKind::Result { call: id.into(), text: String::new(), error }]
         };
-        let ran = |kinds: Vec<EventKind>| trace(&session(kinds), Path::new("/r"), &[], &HashSet::new()).into_iter().map(|item| (item.claim.text, item.ran)).collect::<BTreeMap<_, _>>();
+        let ran = |kinds: Vec<EventKind>| trace(&session(kinds), Path::new("/r"), &[], |_| false).into_iter().map(|item| (item.claim.text, item.ran)).collect::<BTreeMap<_, _>>();
         let [test, passed] = run("1", "cd web && pnpm test", false);
         let found = ran(vec![write("/r/a.ts", "import ky from 'ky';"), test, passed, write("/r/b.ts", "import got from 'got';")]);
         assert_eq!((found["ky"], found["got"]), (true, false));
@@ -335,6 +391,32 @@ mod tests {
     fn own_methods_are_not_claims() {
         let found = origins(&session(vec![write("a.ts", "store.hydrateAll();\nconst x = client.fetchEverything();"), write("b.ts", "class S {\n  hydrateAll() {\n  }\n}")]));
         assert_eq!(found.keys().collect::<Vec<_>>(), ["fetchEverything"]);
+    }
+
+    #[test]
+    fn a_claim_keeps_every_file_and_no_name_hides_an_import() {
+        let import = "import { run } from 'ky/run';";
+        let found = trace(&session(vec![write("/r/a.ts", import), write("/r/b.ts", import), write("/r/a.ts", import), write("/r/c.ts", "export function run() {}")]), Path::new("/r"), &[], |name| name == "run");
+        let run = found.iter().find(|item| item.claim.text == "run").expect("an import is a claim whatever the project declares");
+        assert_eq!((run.file.as_str(), run.also.as_slice()), ("a.ts", ["b.ts".to_owned()].as_slice()));
+    }
+
+    #[test]
+    fn a_name_added_inside_a_long_import_is_a_claim() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("a.ts"), "import {\n  old,\n  fresh,\n} from 'ky';\n").unwrap();
+        let edit = EventKind::Call { id: "e".into(), name: "Edit".into(), input: json!({ "file_path": repo.path().join("a.ts"), "old_string": "  old,\n", "new_string": "  old,\n  fresh,\n" }) };
+        let found = trace(&session(vec![edit]), repo.path(), &[], |_| false);
+        assert_eq!(found.iter().map(|item| (item.claim.text.as_str(), item.claim.of.as_deref())).collect::<Vec<_>>(), [("fresh", Some("ky"))]);
+    }
+
+    #[test]
+    fn an_import_from_the_project_is_no_claim() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("tsconfig.json"), r#"{ "compilerOptions": { "paths": { "@lib/*": ["./lib/*"] } } }"#).unwrap();
+        let file = repo.path().join("a.ts");
+        let found = trace(&session(vec![write(file.to_str().unwrap(), "import { a } from '@lib/a';\nimport { b } from 'b';")]), repo.path(), &[], |_| false);
+        assert_eq!(found.iter().map(|item| item.claim.text.as_str()).collect::<Vec<_>>(), ["b", "b"]);
     }
 
     #[test]

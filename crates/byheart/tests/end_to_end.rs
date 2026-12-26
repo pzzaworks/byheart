@@ -79,6 +79,9 @@ fn a_name_from_the_wrong_path_is_found_and_sent_back_once() {
     std::fs::write(repo.join("a.mjs"), code).unwrap();
     assert!(nudge("claude", "not json").status.success());
     assert!(byheart(home.path(), &package, &["gate"], &payload(true)).stdout.is_empty(), "never twice");
+    assert!(byheart(home.path(), &package, &["gate"], &payload(false)).stdout.is_empty(), "nor after the next answer, for the same code");
+    std::fs::write(repo.join("a.mjs"), format!("{code}\n")).unwrap();
+    assert!(!byheart(home.path(), &package, &["gate"], &payload(false)).stdout.is_empty(), "the code has changed");
 
     std::fs::write(repo.join("a.mjs"), code.replace("finish", "stop")).unwrap();
     assert!(byheart(home.path(), &repo, &["check"], "").status.success(), "a mended mistake is no longer wrong");

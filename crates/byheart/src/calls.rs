@@ -13,6 +13,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use crate::claim::{Class, Language, claims, language};
+use crate::dated::{Dated, dated};
 use crate::origin::holds;
 use crate::verify::Installed;
 
@@ -101,9 +102,16 @@ fn compiler(repo: &Path, file: &Path) -> Option<PathBuf> {
     own.or_else(|| std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join("tsc")).find(|tsc| tsc.is_file()))
 }
 
-/// Runs the compiler on `files` as the project would, and returns what it says.
-fn compile(tsc: &Path, root: &Path, config: Option<&Path>, files: &[PathBuf]) -> anyhow::Result<String> {
-    let scratch = tempfile::Builder::new().prefix("byheart-").tempdir()?;
+/// Files that one compiler reads together, as the project would.
+pub struct Group {
+    pub tsc: PathBuf,
+    pub root: PathBuf,
+    config: Option<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+/// Describes a group to the compiler, in `folder`.
+fn project(Group { root, config, files, .. }: &Group, folder: &Path) -> anyhow::Result<PathBuf> {
     let mut options = serde_json::json!({ "noEmit": true, "skipLibCheck": true, "allowJs": true, "checkJs": true, "incremental": false, "composite": false, "typeRoots": [root.join("node_modules/@types")] });
     if config.is_none() {
         let own = serde_json::json!({ "strict": false, "target": "esnext", "module": "esnext", "moduleResolution": "bundler", "jsx": "preserve", "allowImportingTsExtensions": true });
@@ -116,17 +124,15 @@ fn compile(tsc: &Path, root: &Path, config: Option<&Path>, files: &[PathBuf]) ->
     if let Some(config) = config {
         project["extends"] = config.to_string_lossy().into();
     }
-    let file = scratch.path().join("tsconfig.json");
+    let file = folder.join("tsconfig.json");
     std::fs::write(&file, project.to_string())?;
-    let mut child = Command::new(tsc)
-        .args(["--pretty", "false", "-p"])
-        .arg(&file)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("cannot start {}", tsc.display()))?;
+    Ok(file)
+}
+
+/// What a command prints, when it ends in time.
+pub fn run(mut command: Command) -> anyhow::Result<String> {
+    let name = command.get_program().to_string_lossy().into_owned();
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().with_context(|| format!("cannot start {name}"))?;
     let mut output = child.stdout.take().context("no output")?;
     let reader = std::thread::spawn(move || {
         let mut said = Vec::new();
@@ -137,16 +143,17 @@ fn compile(tsc: &Path, root: &Path, config: Option<&Path>, files: &[PathBuf]) ->
         if started.elapsed() > LIMIT {
             child.kill()?;
             child.wait()?;
-            anyhow::bail!("{} took too long", tsc.display());
+            anyhow::bail!("{name} took too long");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Ok(reader.join().map_err(|_| anyhow::anyhow!("the compiler's output could not be read"))??)
+    Ok(reader.join().map_err(|_| anyhow::anyhow!("the output of {name} could not be read"))??)
 }
 
-/// The calls in `files` that do not fit the installed packages. Errors about
-/// the project's own code are left to the project's own checks.
-pub fn misfits(repo: &Path, files: &HashSet<&str>, own: &HashSet<String>, installed: &mut Installed) -> Vec<Misfit> {
+/// The calls in `files` that do not fit the installed packages, and what these
+/// have deprecated. Errors about the project's own code are left to the
+/// project's own checks.
+pub fn misfits(repo: &Path, files: &HashSet<&str>, own: &HashSet<String>, installed: &mut Installed) -> (Vec<Misfit>, Vec<Dated>) {
     // Files are checked together with the others of the same package.
     let mut groups: BTreeMap<(PathBuf, PathBuf, Option<PathBuf>), Vec<PathBuf>> = BTreeMap::new();
     for name in files.iter().filter(|name| language(name) == Some(Language::Script) && [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts"].iter().any(|end| name.ends_with(end))) {
@@ -157,15 +164,27 @@ pub fn misfits(repo: &Path, files: &HashSet<&str>, own: &HashSet<String>, instal
         let config = above().map(|dir| dir.join("tsconfig.json")).find(|config| config.is_file());
         groups.entry((tsc, root.to_path_buf(), config)).or_default().push(file);
     }
-    let mut out = Vec::new();
+    let (mut out, mut old) = (Vec::new(), Vec::new());
     for ((tsc, root, config), files) in groups {
+        let group = Group { tsc, root, config, files };
         // A compiler that cannot run says nothing about the code.
-        let Ok(said) = compile(&tsc, &root, config.as_deref(), &files) else { continue };
-        out.extend(read(&said, repo, &root, own, installed));
+        let Ok(folder) = tempfile::Builder::new().prefix("byheart-").tempdir() else { continue };
+        let Ok(project) = project(&group, folder.path()) else { continue };
+        let mut tsc = Command::new(&group.tsc);
+        tsc.args(["--pretty", "false", "-p"]).arg(&project).current_dir(&group.root);
+        // Both read the same files for seconds, so they do it side by side.
+        let said = std::thread::scope(|scope| {
+            let errors = scope.spawn(|| run(tsc));
+            old.extend(dated(repo, &group, &project));
+            errors.join()
+        });
+        if let Ok(Ok(said)) = said {
+            out.extend(read(&said, repo, &group.root, own, installed));
+        }
     }
     out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
     out.dedup_by(|a, b| (&a.file, a.line, &a.name) == (&b.file, b.line, &b.name));
-    out
+    (out, old)
 }
 
 fn read(said: &str, repo: &Path, root: &Path, own: &HashSet<String>, installed: &mut Installed) -> Vec<Misfit> {
@@ -197,9 +216,9 @@ fn browser(name: &str) -> bool {
 }
 
 /// Whether the agent wrote this line, seen from everything it put into the file.
-pub fn wrote(added: &str, repo: &Path, misfit: &Misfit) -> bool {
-    let code = std::fs::read_to_string(repo.join(&misfit.file)).unwrap_or_default();
-    code.lines().nth(misfit.line - 1).map(str::trim).is_some_and(|line| !line.is_empty() && added.lines().any(|own| own.trim() == line || holds(own, line)))
+pub fn wrote(added: &str, repo: &Path, file: &str, line: usize) -> bool {
+    let code = std::fs::read_to_string(repo.join(file)).unwrap_or_default();
+    code.lines().nth(line - 1).map(str::trim).is_some_and(|line| !line.is_empty() && added.lines().any(|own| own.trim() == line || holds(own, line)))
 }
 
 #[cfg(test)]
@@ -229,6 +248,6 @@ mod tests {
         let said = "a.mjs(2,9): error TS2353: Object literal may only specify known properties, and 'prot' does not exist in type 'Options'.\na.mjs(3,10): error TS2554: Expected 1 arguments, but got 2.\na.mjs(4,9): error TS2554: Expected 1 arguments, but got 2.\na.mjs(3,7): error TS2345: Argument of type 'number' is not assignable.\n";
         let found = read(said, &root, &root, &HashSet::from(["mine".to_owned()]), &mut Installed::new(&root));
         assert_eq!(found.iter().map(|misfit| (misfit.line, misfit.name.as_str())).collect::<Vec<_>>(), [(2, "Options"), (3, "start")]);
-        assert!(wrote("start(1, 2);", &root, &found[1]) && !wrote("start(1, 2);", &root, &found[0]));
+        assert!(wrote("start(1, 2);", &root, "a.mjs", 3) && !wrote("start(1, 2);", &root, "a.mjs", 2));
     }
 }

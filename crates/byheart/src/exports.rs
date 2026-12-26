@@ -7,36 +7,48 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::claim::{Language, package};
+use crate::comments::{blank, skip};
+
 fn regex(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a valid pattern")
 }
 
 static LIST: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+(?:type\s+)?\{([^}]*)\}"));
 static DECLARED: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"export\s+(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|enum|interface|type|namespace)\s+([A-Za-z_$][\w$]*)")
+    regex(r"(?m)(^[ \t]*|export\s+)(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|const|let|var|enum|interface|type|namespace|module|import)\s+([A-Za-z_$][\w$]*)")
 });
-static STAR_AS: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+\*\s+as\s+([A-Za-z_$][\w$]*)"));
+static VARIABLES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)(^[ \t]*|export\s+)(?:declare\s+)?(?:const|let|var)\s+([^;]*)"));
+static DEFAULT: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+default\b"));
+static STAR_AS: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+(?:type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)"));
 static STAR: LazyLock<Regex> = LazyLock::new(|| regex(r#"export\s+(?:type\s+)?\*\s+from\s*["']([^"']+)["']"#));
-// CommonJS declarations and ambient modules do not list their names plainly.
-static OPAQUE: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?m)^\s*(?:export\s*=|declare\s+module\s+["'])"#));
+/// With one of these, a declaration file exports only what it says it does.
+static EXPLICIT: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s*(?:type\s*)?[{*=]|export\s+default\s+[\w$.]+\s*;"));
+static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^\s*export\s*="));
+static AMBIENT: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?m)^\s*(?:export\s+)?declare\s+module\s+["']([^"']+)["']"#));
+static OPENS_LIST: LazyLock<Regex> = LazyLock::new(|| regex(r"\bexport(?:\s+type)?\s*$"));
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Entry {
     /// The type declarations behind the import path.
     Types(PathBuf),
-    /// The package lists its entry points, and this is not one of them.
+    /// There is something to load, without types.
+    Plain,
+    /// The package has nothing at this path.
     Closed,
     Unknown,
 }
 
 fn declaration(path: &Path) -> Option<PathBuf> {
     let text = path.to_string_lossy();
-    if [".d.ts", ".d.mts", ".d.cts"].iter().any(|end| text.ends_with(end)) {
+    // A package of the same project may point at its sources.
+    if [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts"].iter().any(|end| text.ends_with(end)) {
         return path.is_file().then(|| path.to_path_buf());
     }
-    let swaps = [(".mjs", ".d.mts"), (".cjs", ".d.cts"), (".js", ".d.ts")];
-    let swapped = swaps.iter().find_map(|(from, to)| Some(format!("{}{to}", text.strip_suffix(from)?)));
-    [swapped, Some(format!("{text}.d.ts")), Some(format!("{text}/index.d.ts"))].into_iter().flatten().map(PathBuf::from).find(|file| file.is_file())
+    let swaps = [(".mjs", ".d.mts"), (".cjs", ".d.cts"), (".js", ".d.ts"), (".js", ".ts"), (".js", ".tsx"), (".mjs", ".mts")];
+    let swapped = swaps.iter().filter_map(|(from, to)| Some(format!("{}{to}", text.strip_suffix(from)?)));
+    let added = [".d.ts", "/index.d.ts", ".ts", ".tsx", "/index.ts", "/index.tsx"].map(|end| format!("{text}{end}"));
+    swapped.chain(added).map(PathBuf::from).find(|file| file.is_file())
 }
 
 /// The file a conditional export leads to, types first.
@@ -49,58 +61,196 @@ fn target(value: &Value) -> Option<&str> {
     }
 }
 
+fn manifest(dir: &Path) -> Value {
+    std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// Whether something can be loaded from here: a file, with its ending or
+/// without, or a folder with an entry of its own.
+fn loads(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let beside = || path.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().filter_map(Result::ok);
+    path.is_file() || path.join("package.json").is_file() || ["js", "mjs", "cjs", "json"].iter().any(|end| path.join(format!("index.{end}")).is_file()) || beside().any(|file| file.file_name().to_string_lossy().starts_with(&format!("{name}.")))
+}
+
 /// Resolves `hono/conninfo` as package folder `hono` and subpath `conninfo`.
 pub fn entry(dir: &Path, subpath: &str) -> Entry {
-    let manifest = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
-    let file = |path: &str| declaration(&dir.join(path.trim_start_matches("./"))).map_or(Entry::Unknown, Entry::Types);
+    let manifest = manifest(dir);
+    let file = |path: &str| {
+        let path = dir.join(path.trim_start_matches("./"));
+        declaration(&path).map_or_else(|| if loads(&path) { Entry::Plain } else { Entry::Unknown }, Entry::Types)
+    };
     let exports = &manifest["exports"];
     if let Some(map) = exports.as_object().filter(|map| map.keys().any(|key| key.starts_with('.'))) {
         let key = if subpath.is_empty() { ".".to_owned() } else { format!("./{subpath}") };
+        // What is listed exists, even where its types cannot be found.
+        let listed = |value: &Value, middle: &str| match target(value) {
+            Some(path) => match file(&path.replace('*', middle)) {
+                Entry::Unknown if middle.is_empty() => Entry::Plain,
+                entry => entry,
+            },
+            None if value.is_null() => Entry::Closed,
+            None => Entry::Unknown,
+        };
         if let Some(value) = map.get(&key) {
-            return target(value).map_or(Entry::Unknown, file);
+            return listed(value, "");
         }
-        for (pattern, value) in map {
-            let Some((before, after)) = pattern.split_once('*') else { continue };
+        // The longest pattern decides, so that `./internal/*` can close a part.
+        let mut patterns: Vec<_> = map.iter().filter_map(|(pattern, value)| Some((pattern.split_once('*')?, value))).collect();
+        patterns.sort_by_key(|((before, _), _)| std::cmp::Reverse(before.len()));
+        for ((before, after), value) in patterns {
             if let Some(middle) = key.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) {
-                return target(value).map_or(Entry::Unknown, |path| file(&path.replace('*', middle)));
+                return listed(value, middle);
             }
         }
         return Entry::Closed;
     }
     if !subpath.is_empty() {
-        return file(subpath);
+        if !exports.is_null() {
+            return Entry::Closed;
+        }
+        return match file(&versioned(&manifest, subpath)) {
+            Entry::Unknown => Entry::Closed,
+            entry => entry,
+        };
     }
     let main = target(exports).or_else(|| manifest["types"].as_str()).or_else(|| manifest["typings"].as_str());
-    file(main.unwrap_or("index.d.ts"))
+    file(&versioned(&manifest, main.unwrap_or("index.d.ts")))
+}
+
+/// The types a package keeps for today's TypeScript, when it has several.
+fn versioned(manifest: &Value, path: &str) -> String {
+    let path = path.trim_start_matches("./");
+    // Ranges such as `>=4.2` or `<=5.0`; the first that fits decides.
+    let today = |range: &str| {
+        range.split_whitespace().all(|part| {
+            let number: f64 = part.trim_start_matches(['<', '>', '=', '~', '^']).split('.').take(2).collect::<Vec<_>>().join(".").parse().unwrap_or_default();
+            match part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
+                "<" | "<=" => number > 5.0,
+                _ => number <= 5.9,
+            }
+        })
+    };
+    let map = manifest["typesVersions"].as_object().into_iter().flatten().find(|(range, _)| today(range)).and_then(|(_, map)| map.as_object());
+    let moved = map.into_iter().flatten().find_map(|(pattern, targets)| {
+        let to = targets.as_array()?.first()?.as_str()?;
+        match pattern.trim_start_matches("./").split_once('*') {
+            Some((before, after)) => Some(to.replace('*', path.strip_prefix(before)?.strip_suffix(after)?)),
+            None => (pattern.trim_start_matches("./") == path).then(|| to.to_owned()),
+        }
+    });
+    moved.unwrap_or_else(|| path.to_owned())
+}
+
+/// The paths a package lists for import, as code writes them.
+pub fn entries(dir: &Path, package: &str) -> BTreeSet<String> {
+    manifest(dir)["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix("./")).filter(|key| !key.contains('*')).map(|key| format!("{package}/{key}")).collect()
+}
+
+/// A declaration file without what stands inside braces, except the lists of
+/// `export { a, b }`: names in a namespace are not exports of the file.
+fn top(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let (mut depth, mut list, mut at) = (0_usize, false, 0);
+    while at < bytes.len() {
+        // A brace inside a string or a template opens nothing.
+        let end = if matches!(bytes[at], b'"' | b'\'' | b'`') { skip(bytes, at, Language::Script) } else { at + 1 };
+        match bytes[at] {
+            b'{' => {
+                if depth == 0 {
+                    list = OPENS_LIST.is_match(&String::from_utf8_lossy(&out[out.len().saturating_sub(40)..]));
+                    out.push(b'{');
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    out.push(b'}');
+                }
+            }
+            _ if depth == 0 || (list && depth == 1) => out.extend(&bytes[at..end]),
+            _ => {}
+        }
+        at = end;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The names in `a: Map<x, y>, b = 1`.
+fn variables(list: &str) -> Vec<&str> {
+    let (mut depth, mut from, mut out) = (0_i32, 0, Vec::new());
+    let mut before = ' ';
+    for (at, c) in list.char_indices().chain([(list.len(), ',')]) {
+        match c {
+            '(' | '[' | '<' | '{' => depth += 1,
+            '>' if before == '=' => {}
+            ')' | ']' | '>' | '}' => depth -= 1,
+            ',' if depth <= 0 => {
+                let item = list[from..at].trim_start();
+                let end = item.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(item.len());
+                out.push(&item[..end]);
+                from = at + 1;
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    out
+}
+
+/// The declarations behind `export * from "other"`, seen from a file.
+fn dependency(file: &Path, specifier: &str) -> Option<PathBuf> {
+    let name = package(specifier)?;
+    let sub = specifier[name.len()..].trim_start_matches('/');
+    // pnpm links packages, and their own dependencies lie beside the real one.
+    let real = file.canonicalize().ok()?;
+    let types = format!("@types/{}", name.trim_start_matches('@').replace('/', "__"));
+    real.ancestors().flat_map(|dir| [dir.join("node_modules").join(name), dir.join("node_modules").join(&types)]).filter(|dir| dir.is_dir()).find_map(|dir| match entry(&dir, sub) {
+        Entry::Types(file) => Some(file),
+        _ => None,
+    })
 }
 
 /// The names a declaration file exports, or `None` when some cannot be told.
 pub fn names(file: &Path) -> Option<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     let mut seen = HashSet::new();
-    let mut queue = vec![file.to_path_buf()];
-    while let Some(file) = queue.pop() {
+    let mut queue = vec![(file.to_path_buf(), true)];
+    while let Some((file, first)) = queue.pop() {
         if !seen.insert(file.clone()) {
             continue;
         }
-        let code = std::fs::read_to_string(&file).ok()?;
-        if OPAQUE.is_match(&code) {
+        let code = blank(&std::fs::read_to_string(&file).ok()?, Language::Script);
+        let declares = [".d.ts", ".d.mts", ".d.cts"].iter().any(|end| file.to_string_lossy().ends_with(end));
+        // Braces in real code are too many things to look only outside them.
+        let code = if declares { top(&code) } else { code };
+        // `declare module "x"` in x itself holds what x exports; elsewhere it
+        // only adds to another package.
+        let place = file.to_string_lossy();
+        let whole = AMBIENT.captures_iter(&code).any(|hit| place.contains(&format!("node_modules/{}/", &hit[1])) || place.contains(&format!("node_modules/@types/{}/", hit[1].trim_start_matches('@').replace('/', "__"))));
+        if ASSIGNED.is_match(&code) || whole {
             return None;
         }
-        for list in LIST.captures_iter(&code) {
-            for item in list[1].split(',') {
-                let name = item.split_whitespace().next_back().unwrap_or_default();
-                if !name.is_empty() {
-                    out.insert(name.to_owned());
-                }
-            }
+        for item in LIST.captures_iter(&code).flat_map(|list| list.get(1)).flat_map(|list| list.as_str().split(',')) {
+            out.extend(item.split_whitespace().next_back().map(str::to_owned));
         }
-        out.extend(DECLARED.captures_iter(&code).chain(STAR_AS.captures_iter(&code)).map(|hit| hit[1].to_owned()));
+        // Without a list, all that a declaration file declares is exported.
+        let implicit = declares && !EXPLICIT.is_match(&code);
+        let counts = |hit: &regex::Captures| implicit || hit[1].starts_with("export");
+        out.extend(DECLARED.captures_iter(&code).filter(counts).map(|hit| hit[2].to_owned()));
+        for hit in VARIABLES.captures_iter(&code).filter(counts) {
+            out.extend(variables(hit.get(2)?.as_str()).into_iter().filter(|name| !name.is_empty() && *name != "enum").map(str::to_owned));
+        }
+        out.extend(STAR_AS.captures_iter(&code).map(|hit| hit[1].to_owned()));
+        // `export *` passes on everything but the default.
+        if first && DEFAULT.is_match(&code) {
+            out.insert("default".into());
+        }
         for hit in STAR.captures_iter(&code) {
-            if !hit[1].starts_with('.') {
-                return None;
-            }
-            queue.push(declaration(&file.parent()?.join(&hit[1]))?);
+            let next = if hit[1].starts_with('.') { declaration(&file.parent()?.join(&hit[1])) } else { dependency(&file, &hit[1]) };
+            queue.push((next?, false));
         }
     }
     Some(out)
@@ -120,7 +270,7 @@ pub fn for_one_runtime(path: &str) -> bool {
 /// The import paths of a package that do export `wanted`, those for one
 /// runtime last.
 pub fn exporters(dir: &Path, package: &str, wanted: &str) -> Vec<String> {
-    let manifest = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
+    let manifest = manifest(dir);
     let mut paths: Vec<&str> = manifest["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix('.')).filter(|key| !key.contains('*')).collect();
     // The shortest path is the one a person would write.
     paths.sort_by_key(|path| (for_one_runtime(path), path.len(), *path));
@@ -171,12 +321,43 @@ mod tests {
             Entry::Types(file) => names(&file).unwrap().into_iter().collect::<Vec<_>>(),
             other => panic!("{other:?}"),
         };
-        assert_eq!(of(""), ["C", "b", "deep", "getConnInfo"]);
+        assert_eq!(of(""), ["C", "b", "deep", "default", "getConnInfo"]);
         assert_eq!(of("conninfo"), ["GetConnInfo"]);
         assert_eq!(of("x/one"), ["One"]);
         assert_eq!(entry(dir.path(), "limiter"), Entry::Closed);
         assert_eq!(exporters(dir.path(), "hono", "GetConnInfo"), ["hono/conninfo"]);
         assert!(exporters(dir.path(), "hono", "rateLimiter").is_empty());
+    }
+
+    #[test]
+    fn reads_declarations_as_the_compiler_does() {
+        let dir = package(&[
+            ("a.d.ts", "/** `export declare const Ghost` */\nexport declare const enum Level { Low = 1 }\nexport declare const isA: (x: string, y: Map<a, b>) => void, isB: number;\ndeclare namespace Inner {\n  export const Deep: 1;\n}\ndeclare function hidden(): void;\nexport default Inner;\nexport type Open = `:${string}{${string}`;\nexport declare abstract class Base<T> {\n  export: string;\n}\n"),
+            ("implicit.d.ts", "import { x } from './a';\ntype AsArray<T> = T[];\nexport declare class Hook {}\ndeclare function free(): void;\n"),
+            ("src.ts", "import { a } from 'b';\nconst local = { x: 1 };\nexport const Card = () => { return 1; };\nexport async function load() {}\n"),
+        ]);
+        let of = |file: &str| names(&dir.path().join(file)).unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(of("a.d.ts"), ["Base", "Level", "Open", "default", "isA", "isB"]);
+        assert_eq!(of("implicit.d.ts"), ["AsArray", "Hook", "free"]);
+        assert_eq!(of("src.ts"), ["Card", "load"]);
+    }
+
+    #[test]
+    fn follows_what_a_package_passes_on() {
+        let dir = package(&[
+            ("node_modules/query/package.json", r#"{"types":"old.d.ts","typesVersions":{"<=4.9":{"*":["none/*"]},">=5.0":{"old.d.ts":["new.d.ts"]}}}"#),
+            ("node_modules/query/old.d.ts", "export declare const old: 1;"),
+            ("node_modules/query/new.d.ts", "export * from 'core';\nexport declare const useQuery: 1;"),
+            ("node_modules/core/index.d.ts", "export declare class QueryClient {}\nexport default QueryClient;"),
+            ("node_modules/core/lib/deep.js", ""),
+        ]);
+        let query = dir.path().join("node_modules/query");
+        let Entry::Types(file) = entry(&query, "") else { panic!("no types") };
+        assert_eq!(names(&file).unwrap().into_iter().collect::<Vec<_>>(), ["QueryClient", "useQuery"]);
+        std::fs::write(query.join("whole.d.ts"), "import { x } from 'core';\ndeclare module 'query' {\n  export function hidden(): void;\n}\n").unwrap();
+        assert_eq!(names(&query.join("whole.d.ts")), None, "its own names stand inside");
+        let core = dir.path().join("node_modules/core");
+        assert_eq!([entry(&core, "lib/deep"), entry(&core, "lib/deep.js"), entry(&core, "lib"), entry(&core, "nowhere")], [Entry::Plain, Entry::Plain, Entry::Closed, Entry::Closed]);
     }
 
     #[test]
