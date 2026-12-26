@@ -1,6 +1,6 @@
 [package]
 name = "byheart"
-version = "0.4.0"
+version = "0.5.0"
 description = "Tells code an agent looked up from code it wrote from memory, and checks the memory against installed packages"
 repository = "https://github.com/pzzaworks/byheart"
 homepage = "https://byheart.pzza.works"
@@ -14,7 +14,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-agent-sessions = { package = "pzzaworks-agent-sessions", version = "0.3.0", path = "../sessions" }
+agent-sessions = { package = "pzzaworks-agent-sessions", version = "0.4.0", path = "../sessions" }
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 ignore = "0.4.35"

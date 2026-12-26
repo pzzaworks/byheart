@@ -156,7 +156,7 @@ calls were not checked: TypeScript stopped at server.ts:4: Variable declaration 
 
 ### Links
 
-An agent also writes web addresses from memory. `byheart audit --links` opens them (from the next version on, or with `cargo install --git https://github.com/pzzaworks/byheart byheart`):
+An agent also writes web addresses from memory. `byheart audit --links` opens them:
 
 ```text
   by heart, and wrong (1)
