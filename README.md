@@ -242,6 +242,8 @@ With the hooks of `byheart init`, Claude Code with Haiku wrote the service again
 
 In 30 short sessions, each about one package in a TypeScript project, the agent looked at the installed packages first and got no package name wrong. The hooks ran in 15 of them and said nothing, so expect no difference on work like that. Full write-up: [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes).
 
+Bigger models need it less. With the order service again, eight sessions each, 3 of 8 servers from Haiku 5.5 failed on that same import, and none from Sonnet 5.6 or Opus 5.6. In eight more sessions with Opus the hooks said nothing. Of 704 names written by heart in all 32 sessions, the audit found the three wrong ones and raised no false alarm. Full write-up: [Checking the script](https://byheart.pzza.works/research/checking-the-script).
+
 ## When to use it
 
 Use Byheart when an agent writes against libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
@@ -251,7 +253,7 @@ Run it where the packages are installed, or there is nothing to check against. C
 ## Documentation
 
 - [Guide](https://byheart.pzza.works/guide): every command, and the settings for each agent
-- [Off book](https://byheart.pzza.works/research/off-book), [A whisper after the edit](https://byheart.pzza.works/research/a-whisper) and [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes): the experiments behind the results
+- [Off book](https://byheart.pzza.works/research/off-book), [A whisper after the edit](https://byheart.pzza.works/research/a-whisper), [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes) and [Checking the script](https://byheart.pzza.works/research/checking-the-script): the experiments behind the results
 
 ## Development
 
