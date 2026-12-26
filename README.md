@@ -81,6 +81,13 @@ A coding agent knows public packages as they were when it was trained. It knows 
 
 The answer is on your disk all along. Byheart reads the declarations as the compiler does and hands over all of it at once.
 
+What makes it work:
+
+- **It reads what is installed.** An internal package and this morning's release are as easy as a famous one.
+- **One answer, not ten files.** The import, the call, every option with what it does, and where that option goes.
+- **It fits.** An agent sees about 30,000 characters of a result. The answer stays below that, so nothing is read twice.
+- **Any model gains.** It is plain text on the command line, and the check afterwards does not depend on what the model believes.
+
 Then there is what the agent does not look up. It imports a function because it remembers it. Usually it is right. When it is not, it looks exactly the same in the diff.
 
 The transcript knows the difference: it holds everything the agent read before it wrote. Byheart compares the two, so your review can start with the lines nobody looked up.
@@ -269,7 +276,20 @@ For an agent without a readable log, have it run `byheart hook --agent <name>` a
 
 ## Results
 
-Claude Code with Opus 5.6 wrote a mailer with a package that no model has seen: a public one, renamed throughout its code, types and files, so that it is as new to the model as an internal library of yours. Six sessions without Byheart and six with the hooks of `byheart init`:
+Ten small jobs with a package that no model has seen: a public one, renamed throughout its code, types and files, so that it is as new to the model as an internal library of yours. Every program ran against a real Redis:
+
+| | Without | With |
+| --- | --- | --- |
+| Steps, Opus 5.6 | 10.1 | 3.9 |
+| Steps, Qwen4 Max, five jobs | 16.4 | 4.2 |
+| Steps, DeepSeek V4.1 Flash | 24.2 | 19.2 |
+| Programs that work, Opus 5.6 | 10 of 10 | 10 of 10 |
+| Programs that work, Qwen4 Max, five jobs | 5 of 5 | 5 of 5 |
+| Programs that work, DeepSeek V4.1 Flash | 10 of 10 | 10 of 10 |
+
+With Opus, a job took 27 seconds instead of 48 and cost $0.29 instead of $0.63.
+
+A larger job with the same package, a mailer with everything in it, went to Claude Code with Opus 5.6. Six sessions without Byheart and six with the hooks of `byheart init`:
 
 | | Without | With |
 | --- | --- | --- |
