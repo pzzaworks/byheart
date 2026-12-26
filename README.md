@@ -69,6 +69,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
 - **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
+- **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
 - **Stays local.** One binary, no account, no server, no telemetry.
 
 ## Installation
@@ -106,9 +107,9 @@ byheart init                      # or: byheart init --agent claude,codex
 Or look back, in the project your agent just worked in:
 
 ```bash
-byheart audit                     # the newest session
+byheart audit                     # the newest conversation, subagents included
 byheart blame server.ts           # the origin of every claim, beside its line
-byheart check                     # exit 1 when an import or a memory does not hold
+byheart check                     # exit 1 when an import or a memory does not hold, 2 when it could not look
 ```
 
 `blame` puts the origin next to the code:
@@ -123,15 +124,31 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart audit` | Counts the claims of the newest session by origin and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request |
+| `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
-| `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it |
+| `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it. See [exit codes](#exit-codes) |
 | `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
 | `byheart nudge --agent <name>` | The hook that answers after each edit |
-| `byheart gate` | The same check as a stop hook |
+| `byheart gate` | The same check as a stop hook, for an agent and its subagents |
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
-`--repo <path>` looks at another repository than the current folder.
+`--repo <path>` looks at another repository than the current folder. `blame` then finds a relative path there too, also when the current folder has a file of the same name.
+
+### Exit codes
+
+`byheart check` tells a finding from a check that did not happen:
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Nothing wrong was found, or the code names no package and no import |
+| 1 | Something does not hold, one line for each on standard output |
+| 2 | Nothing was checked, or the check failed. Standard error says which: no session wrote code here, none has the id you gave, the packages are not installed, or what went wrong |
+
+When imports could be checked and calls could not, standard error says that too, with the reason, and the code stays 0 or 1:
+
+```text
+calls were not checked: TypeScript stopped at server.ts:4: Variable declaration expected
+```
 
 ### In a pull request
 
@@ -160,6 +177,8 @@ These imports do not match the installed packages:
 
 The way out is looked up in the same package and its installed family, here `@hono`. Byheart stays silent about everything it cannot decide. In Claude Code and Codex it also checks once more before the agent stops, and sends it back once, never in a loop.
 
+In Claude Code a subagent is checked when it ends, so the one who made a mistake corrects it. The main agent hears only about what is still wrong in the files when it stops. Run `byheart init` again if you set Byheart up before it could do this.
+
 Codex asks you to trust new hooks: open `/hooks` there once. Restart OpenCode after `init`.
 
 ## Supported agents
@@ -176,11 +195,11 @@ For an agent without a readable log, have it run `byheart hook --agent <name>` a
 ## How it works
 
 1. **Read the session.** Files, search results, command output, your messages and the instruction files, in the order the agent saw them.
-2. **Collect the claims.** Every package, imported name, method and version in the code the agent wrote.
+2. **Collect the claims.** Every package, imported name, method and version in the code the agent wrote. An import that is only a sample inside a string is not one. The same goes for the text between tags in JSX, Vue, Svelte and Astro. When a shell command such as `sed -i` or a small script edits a file, an import line counts only when it stands word for word in both the command and the file, and when it surely was not there before: the agent had just seen that part of the file without it, or the command always puts it at the top. Otherwise it may be yours, and Byheart says nothing.
 3. **Find the origin.** A claim is *read* or *told* only when it was there before the code was written. Otherwise it is *by heart*.
-4. **Check the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path, in every file it was written to. A version holds when the installed one fits its range. Aliases from `tsconfig.json` or a bundler, and the project's own packages, are not claims.
-5. **Check the calls.** `tsc` from the project, or from your path, reads the files the agent wrote. Only errors about installed packages, on lines the agent wrote, are reported. Nothing is built and nothing in the project changes.
-6. **Ask what is out of date.** The same TypeScript knows which names their package has marked as deprecated. Those the agent wrote from memory are listed with the package's own advice. They work, so `check` does not fail on them, and what the project itself already uses is left out.
+4. **Check the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path, in every file it was written to. In a workspace, packages and lock files are found up to the root of the Git repository, wherever the session began. A version holds when the installed one fits its range. Aliases from `tsconfig.json` or a bundler, and the project's own packages, are not claims.
+5. **Check the calls.** `tsc` from the project, or from your path, reads the files the agent wrote. Only errors about installed packages, on lines the agent wrote, are reported. It also has the last word on imported names: one it does not find is wrong, and one it accepts is right, provided it has read types for that import. Nothing is built and nothing in the project changes.
+6. **Ask what is out of date.** The same TypeScript knows which names their package has marked as deprecated. Those the agent wrote from memory are listed with the package's own advice. They work, so `check` does not fail on them, and what the project itself already uses is left out. When calls or deprecated names cannot be checked, the audit says so in one line, with the reason. TypeScript does not read `.vue`, `.svelte` and `.astro` files, so there only the imports are checked.
 
 ## Results
 
@@ -202,7 +221,7 @@ In 30 short sessions, each about one package in a TypeScript project, the agent 
 
 Use Byheart when an agent writes against libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5 or 6, because version 7 no longer comes with the library that lists them. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
+Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use agent_sessions::{Action, EventKind, Session, actions};
+use agent_sessions::{Action, Event, EventKind, Session, actions};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::claim::{Claim, Class, claims, language, placed};
 use crate::own::owns;
+use crate::typed::{View, always, typed, views};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "origin", rename_all = "lowercase")]
 pub enum Origin {
     /// In a tool's answer before the code was written.
@@ -27,14 +28,14 @@ pub enum Origin {
     Heart,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Traced {
     #[serde(flatten)]
     pub claim: Claim,
     /// The first file it was written to, from the repository root.
     pub file: String,
     /// The other files it was written to.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<String>,
     #[serde(flatten)]
     pub origin: Origin,
@@ -49,6 +50,12 @@ static RUNS: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("a valid pattern")
 });
+
+// The way to a folder, before the command that says something.
+static ON_THE_WAY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\s*(?:cd\s+(?:"[^"]*"|'[^']*'|\$\([^)]*\)|(?:\\.|[^\s;&])+)\s*(?:&&|;|\n)\s*)+"#).expect("a valid pattern"));
+
+// What brings in the work of others, or another state of the files.
+static MOVES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bgit\b[^\n;|&]*\s(?:am|apply|checkout|cherry-pick|merge|pull|rebase|reset|restore|revert|stash|switch)\b|(?:^|[\n;|&(])\s*(?:cp|mv|patch|rsync)\s").expect("a valid pattern"));
 
 fn word_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
@@ -107,7 +114,10 @@ fn source(name: &str, input: &serde_json::Value, repo: &Path) -> String {
         Some(Action::Read { path } | Action::Write { path, .. }) => line(&path),
         Some(Action::Fetch { url }) => line(&url),
         Some(Action::Search { pattern, .. }) => line(&format!("search {pattern}")),
-        Some(Action::Shell { command }) => line(&format!("$ {command}")),
+        Some(Action::Shell { command }) => {
+            let rest = ON_THE_WAY.find(&command).map_or("", |way| &command[way.end()..]);
+            line(&format!("$ {}", if rest.is_empty() { command.trim_start() } else { rest }))
+        }
         None => name.to_owned(),
     }
 }
@@ -162,6 +172,72 @@ pub fn declared(code: &str) -> impl Iterator<Item = &str> {
     DECLARED.captures_iter(code).filter_map(move |hit| (1..=3).find_map(|at| hit.get(at)).filter(|name| !imported(&hit, name.end()))).map(|name| name.as_str())
 }
 
+/// What a call wrote, as far as its words and the log before it tell. One that
+/// failed put nothing in a file, but a script may write first and fail later.
+pub fn writes(session: &Session, at: usize, cwd: &Path) -> Vec<Action> {
+    let EventKind::Call { name, input, .. } = &session.events[at].kind else { return Vec::new() };
+    let mut done = actions(name, input);
+    let failed = session.result_of(at).map(|(_, error)| error);
+    let command = done.iter().find_map(|action| if let Action::Shell { command } = action { Some(command) } else { None });
+    let Some(command) = command else { return if failed == Some(true) { Vec::new() } else { done } };
+    let Some((path, lines)) = typed(command, cwd).filter(|_| failed == Some(false)) else { return done };
+    let file = cwd.join(&path);
+    let first = &command[ON_THE_WAY.find(command).map_or(0, |way| way.end())..];
+    let new = |line: &&str| !shown(session, at, line) && (always(first, line) || added(session, at, &file, line));
+    let added: String = lines.lines().filter(new).flat_map(|line| [line, "\n"]).collect();
+    if !added.is_empty() {
+        done.push(Action::Write { path, added, removed: String::new() });
+    }
+    done
+}
+
+/// Whether the session has seen `file` without this line, which stands there
+/// now. What it saw before the user's last word, or before it moved the files to
+/// another state, no longer counts.
+fn added(session: &Session, at: usize, file: &Path, line: &str) -> bool {
+    let code = std::fs::read_to_string(file).unwrap_or_default();
+    let moves = |action: &Action| matches!(action, Action::Shell { command } if MOVES.is_match(command));
+    let turns = |event: &Event| match &event.kind {
+        EventKind::User(_) => true,
+        EventKind::Call { name, input, .. } => actions(name, input).iter().any(moves),
+        _ => false,
+    };
+    let recent = session.events[..=at].iter().rposition(turns).map_or(0, |last| last + 1);
+    (recent..at).any(|at| view(session, at, file).is_some_and(|view| view.lacks(line, &code)))
+}
+
+/// What a call showed of `file`, or put there as a whole.
+fn view(session: &Session, at: usize, file: &Path) -> Option<View> {
+    let EventKind::Call { name, input, .. } = &session.events[at].kind else { return None };
+    let (text, _) = session.result_of(at).filter(|(_, error)| !error)?;
+    let cwd = session.cwd_at(at).map_or(Path::new(""), PathBuf::as_path);
+    let same = |path: &str| cwd.join(path) == file || cwd.join(path).canonicalize().is_ok_and(|path| file.canonicalize().is_ok_and(|file| path == file));
+    match actions(name, input).as_slice() {
+        [Action::Read { path }] if same(path) => Some(View::new(text, false)),
+        [Action::Write { path, added, .. }] if input["content"].is_string() && same(path) => Some(View::new(added, true)),
+        [Action::Shell { command }] => views(command).filter(|(path, _)| same(path)).map(|(_, top)| View::new(text, top)),
+        _ => None,
+    }
+}
+
+/// Whether the session has shown a line before this event. It was somewhere
+/// already then, and a command that names it may only move or look for it.
+fn shown(session: &Session, at: usize, line: &str) -> bool {
+    session.events[..at].iter().any(|event| match &event.kind {
+        EventKind::User(text) | EventKind::Notice(text) | EventKind::Result { text, error: false, .. } => text.contains(line),
+        _ => false,
+    })
+}
+
+/// The last call that ran a program or a test without an error.
+pub fn last_run(session: &Session) -> Option<usize> {
+    let ran = |action: &Action| matches!(action, Action::Shell { command } if RUNS.is_match(command));
+    (0..session.events.len()).rev().find(|at| match &session.events[*at].kind {
+        EventKind::Call { name, input, .. } => actions(name, input).iter().any(ran) && session.result_of(*at).is_some_and(|(_, error)| !error),
+        _ => false,
+    })
+}
+
 /// Every claim a session wrote into `repo`, with the origin of its first use.
 /// `own` knows the names the repository's code declares.
 pub fn trace(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str) -> bool) -> Vec<Traced> {
@@ -179,10 +255,12 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str)
     let mut out: Vec<(usize, Traced)> = Vec::new();
     let mut current: HashMap<String, Vec<(Claim, String)>> = HashMap::new();
     let mut owned: HashMap<(PathBuf, String), bool> = HashMap::new();
-    let mut last_run = None;
+    let last_run = last_run(session);
     for (at, event) in session.events.iter().enumerate() {
         match &event.kind {
             EventKind::User(text) => seen.push(Seen { text, source: None, faded: false }),
+            // A subagent's report or a hook's answer was read, not told.
+            EventKind::Notice(text) => seen.push(Seen { text, source: Some("a notice".into()), faded: false }),
             EventKind::Result { call, text, .. } => {
                 seen.push(Seen { text, source: Some(calls.get(call.as_str()).cloned().unwrap_or_default()), faded: false });
             }
@@ -191,24 +269,8 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str)
             EventKind::Call { id, name, input } => {
                 calls.insert(id, source(name, input, repo));
                 let cwd = session.cwd_at(at).map_or(repo, PathBuf::as_path);
-                let done = actions(name, input);
-                // A refused or failed write put nothing in the file. A script
-                // may write first and fail later, so its writes still count.
-                let script = done.iter().any(|action| matches!(action, Action::Shell { .. }));
-                if !script && session.result_of(at).is_some_and(|(_, error)| error) {
-                    continue;
-                }
-                for action in done {
-                    let (path, added, removed) = match action {
-                        Action::Write { path, added, removed } => (path, added, removed),
-                        Action::Shell { command } => {
-                            if RUNS.is_match(&command) && session.result_of(at).is_some_and(|(_, error)| !error) {
-                                last_run = Some(at);
-                            }
-                            continue;
-                        }
-                        _ => continue,
-                    };
+                for action in writes(session, at, cwd) {
+                    let Action::Write { path, added, removed } = action else { continue };
                     let Some(file) = relative(repo, cwd, &path) else { continue };
                     mine.extend(declared(&added).map(str::to_owned));
                     let before = claims(&file, &removed);
@@ -275,9 +337,11 @@ fn imported(repo: &Path, file: &str) -> Vec<(Claim, String)> {
 pub fn written(session: &Session, repo: &Path) -> BTreeMap<String, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for (at, event) in session.events.iter().enumerate() {
-        let EventKind::Call { name, input, .. } = &event.kind else { continue };
+        if !matches!(event.kind, EventKind::Call { .. }) {
+            continue;
+        }
         let cwd = session.cwd_at(at).map_or(repo, PathBuf::as_path);
-        for action in actions(name, input) {
+        for action in writes(session, at, cwd) {
             let Action::Write { path, added, .. } = action else { continue };
             if let Some(file) = relative(repo, cwd, &path) {
                 let all = out.entry(file).or_default();
@@ -292,7 +356,6 @@ pub fn written(session: &Session, repo: &Path) -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_sessions::Event;
     use serde_json::json;
 
     fn session(kinds: Vec<EventKind>) -> Session {
@@ -322,6 +385,15 @@ mod tests {
         assert_eq!(declared("type Walker struct {\n}\ntrait A {\n    type Item;\n}\n").collect::<Vec<_>>(), ["Walker", "A", "Item"]);
         let found = origins(&session(vec![write("/r/a.ts", "import { z, type Infer } from 'zod';")]));
         assert_eq!(found["Infer"], Origin::Heart);
+    }
+
+    #[test]
+    fn a_source_is_named_by_its_command_not_its_folder() {
+        let named = |command: &str| source("Bash", &json!({ "command": command }), Path::new("/r"));
+        assert_eq!(named("cd /r/some/long/folder && cat node_modules/x/index.d.ts | head"), "$ cat node_modules/x/index.d.ts | head");
+        assert_eq!(named("cd \"/a b\" && cd c\\ d; cd $(git rev-parse --show-toplevel)\n\nrg x"), "$ rg x");
+        assert_eq!(named("cd /r/web"), "$ cd web");
+        assert_eq!(named("cdk synth && ls"), "$ cdk synth && ls");
     }
 
     #[test]

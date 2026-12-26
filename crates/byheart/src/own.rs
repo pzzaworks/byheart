@@ -12,10 +12,12 @@ use crate::comments::blank;
 
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",(\s*[}\]])").expect("a valid pattern"));
 
-/// The folders above a file, up to the repository.
-pub fn above<'a>(repo: &'a Path, file: &str) -> impl Iterator<Item = PathBuf> + use<'a> {
+/// The folders above a file, up to the repository. A session may have begun in
+/// one part of a workspace, whose packages and lock file lie at the root.
+pub fn above(repo: &Path, file: &str) -> impl Iterator<Item = PathBuf> + use<> {
+    let root = repo.ancestors().find(|dir| dir.join(".git").exists()).unwrap_or(repo);
     let file = repo.join(file);
-    file.ancestors().skip(1).take_while(|dir| dir.starts_with(repo)).map(Path::to_path_buf).collect::<Vec<_>>().into_iter()
+    file.ancestors().skip(1).take_while(|dir| dir.starts_with(root)).map(Path::to_path_buf).collect::<Vec<_>>().into_iter()
 }
 
 /// Whether `name` leads to the project's own code, seen from `file`.

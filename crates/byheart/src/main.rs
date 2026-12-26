@@ -5,27 +5,29 @@ mod claim;
 mod comments;
 mod dated;
 mod exports;
+mod gate;
 mod origin;
 mod own;
+mod report;
+mod typed;
 mod verify;
 
-use std::collections::{BTreeMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::LazyLock;
 
 use agent_sessions::setup::{self, Host, Moment};
-use agent_sessions::{Action, EventKind, Session, actions, hook, map_sessions};
+use agent_sessions::{Action, EventKind, Session, actions, helpers, hook, parse};
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
-use serde::Serialize;
 
-use calls::{Misfit, misfits, wrote};
+use calls::wrote;
 use dated::Dated;
-use origin::{Origin, Traced, instructions, relative, trace, written};
-use verify::{Installed, Verdict, declared_in};
+use origin::{Origin, Traced, instructions, relative, writes};
+use report::{Finding, Nothing, Report, blind, by, name, nothing, open, own_names, places, reports, sure, undecided, verify, works, wrong};
+use typed::typed;
+use verify::{Installed, Verdict};
 
 #[derive(Parser)]
 #[command(version, about = "Tells code an agent looked up from code it wrote from memory")]
@@ -39,7 +41,7 @@ struct Cli {
 
 #[derive(Args)]
 struct Which {
-    /// A session id, or its start. The newest session by default.
+    /// A session id, or its start. By default the newest conversation, with its subagents.
     #[arg(long)]
     session: Option<String>,
     /// Every session that wrote to this repository.
@@ -61,7 +63,7 @@ enum Command {
     },
     /// Show a file with the origin of every claim beside its line.
     Blame { file: PathBuf },
-    /// Fail when something written by heart is not in the installed code.
+    /// Fail when something written by heart is not in the installed code: 1 for a finding, 2 when nothing could be checked.
     Check {
         #[command(flatten)]
         which: Which,
@@ -80,136 +82,13 @@ enum Command {
         #[arg(long)]
         agent: String,
     },
-    /// A stop hook: sends the agent back when its memory was wrong.
+    /// A stop hook, for an agent and its subagents: sends one back when its memory was wrong.
     Gate,
     /// Record a hook payload from stdin, for agents without a readable log.
     Hook {
         #[arg(long)]
         agent: String,
     },
-}
-
-#[derive(Serialize)]
-struct Finding {
-    #[serde(flatten)]
-    traced: Traced,
-    /// What came from memory, and any import that is not there: an error may be
-    /// where the agent read its name.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    check: Option<Verdict>,
-    /// Wrong at first, and gone from the file since.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    mended: bool,
-}
-
-#[derive(Serialize)]
-struct Report {
-    agent: String,
-    session: String,
-    at: Option<String>,
-    findings: Vec<Finding>,
-    /// Calls that do not fit the installed package, still in the code.
-    misfits: Vec<Misfit>,
-    /// Written by heart and working, but deprecated by the installed package.
-    dated: Vec<Dated>,
-    #[serde(skip)]
-    wrote: BTreeMap<String, String>,
-}
-
-/// The names a project declares itself. Finding them means reading all of its
-/// code, so that waits until a session turns out to have written some.
-fn own_names(repo: &Path) -> LazyLock<HashSet<String>, impl FnOnce() -> HashSet<String> + Send> {
-    LazyLock::new(|| declared_in(repo))
-}
-
-fn report(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str) -> bool) -> Option<Report> {
-    let findings: Vec<Finding> = trace(session, repo, told, own).into_iter().map(|traced| Finding { traced, check: None, mended: false }).collect();
-    let at = session.events.iter().rev().find_map(|event| event.at.clone());
-    (!findings.is_empty()).then(|| Report { agent: session.agent.clone(), session: session.id.clone(), at, findings, misfits: Vec::new(), dated: Vec::new(), wrote: written(session, repo) })
-}
-
-/// Whether the file still says what the agent once wrote there.
-fn standing(repo: &Path, item: &Traced) -> bool {
-    std::fs::read_to_string(repo.join(&item.file)).is_ok_and(|code| claim::claims(&item.file, &code).contains(&item.claim))
-}
-
-/// Whether an installed package tells for sure what this import can name.
-fn sure(item: &Traced) -> bool {
-    matches!(item.claim.class, claim::Class::Symbol | claim::Class::Entry) && claim::language(&item.file) == Some(claim::Language::Script)
-}
-
-/// Checks one claim in every file it was written to. A mistake that still
-/// stands somewhere counts, and only there.
-fn judge(finding: &mut Finding, repo: &Path, installed: &mut Installed) {
-    let heart = finding.traced.origin == Origin::Heart;
-    if !heart && !sure(&finding.traced) {
-        return;
-    }
-    let files = [finding.traced.file.clone()].into_iter().chain(finding.traced.also.clone());
-    let items: Vec<Traced> = files.map(|file| Traced { file, also: Vec::new(), ..finding.traced.clone() }).collect();
-    let (wrong, right): (Vec<_>, Vec<_>) = items.iter().map(|item| (item, installed.check(item))).partition(|(_, check)| matches!(check, Verdict::Missing(_)));
-    let mut left = wrong.iter().filter(|(item, _)| standing(repo, item));
-    if let Some((first, check)) = left.next() {
-        finding.traced.also = left.map(|(item, _)| item.file.clone()).collect();
-        finding.traced.file.clone_from(&first.file);
-        finding.check = Some(check.clone());
-    } else if heart {
-        finding.mended = !wrong.is_empty();
-        finding.check = wrong.into_iter().chain(right).next().map(|(_, check)| check);
-    }
-}
-
-fn verify(reports: &mut [Report], repo: &Path, own: &HashSet<String>) {
-    let mut installed = Installed::new(repo);
-    reports.iter_mut().flat_map(|report| &mut report.findings).for_each(|finding| judge(finding, repo, &mut installed));
-    let files: HashSet<&str> = reports.iter().flat_map(|report| report.wrote.keys().map(String::as_str)).collect();
-    let (found, old) = misfits(repo, &files, own, &mut installed);
-    for report in reports.iter_mut() {
-        let own = |file: &str, line| report.wrote.get(file).is_some_and(|added| wrote(added, repo, file, line));
-        // A name the agent saw in the project is the project's habit, not a memory.
-        let heart = |name: &str| report.findings.iter().any(|finding| finding.traced.origin == Origin::Heart && finding.traced.claim.text == name);
-        let misfits = found.iter().filter(|misfit| own(&misfit.file, misfit.line)).cloned().collect();
-        let mut dated: Vec<Dated> = old.iter().filter(|item| heart(&item.name) && own(&item.file, item.line)).cloned().collect();
-        // The import and every use of a name are one thing to change.
-        let mut seen = HashSet::new();
-        dated.retain(|item| seen.insert((item.file.clone(), item.name.clone())));
-        (report.misfits, report.dated) = (misfits, dated);
-    }
-}
-
-fn reports(repo: &Path, which: &Which) -> anyhow::Result<Vec<Report>> {
-    let (told, own) = (instructions(repo), own_names(repo));
-    let (mut found, _) = map_sessions(&[repo], |session| {
-        let wanted = which.session.as_ref().is_none_or(|id| session.id.starts_with(id.as_str()));
-        if wanted { report(session, repo, &told, |name| own.contains(name)) } else { None }
-    });
-    found.sort_by(|a, b| b.at.cmp(&a.at));
-    if !which.all {
-        found.truncate(1);
-    }
-    if found.is_empty() {
-        bail!("no readable session wrote code to {}", repo.display());
-    }
-    verify(&mut found, repo, &own);
-    Ok(found)
-}
-
-fn wrong(report: &Report) -> impl Iterator<Item = (&Traced, &str)> {
-    report.findings.iter().filter(|finding| !finding.mended).filter_map(|finding| match &finding.check {
-        Some(Verdict::Missing(why)) => Some((&finding.traced, why.as_str())),
-        _ => None,
-    })
-}
-
-/// Whether nothing here can tell, and a person should look. A method may belong
-/// to the language or to any value, so one that no package names is no sign of
-/// trouble; such methods are only counted.
-fn open(finding: &Finding) -> bool {
-    finding.check == Some(Verdict::Open) && finding.traced.claim.class != claim::Class::Method
-}
-
-fn undecided(report: &Report) -> usize {
-    report.findings.iter().filter(|finding| finding.check == Some(Verdict::Open) && !open(finding)).count()
 }
 
 /// The start of a session's id, as `--session` takes it. Only a random id is
@@ -219,22 +98,21 @@ fn short(id: &str) -> &str {
     if random { &id[..8] } else { id }
 }
 
-/// Every file a claim stands in.
-fn places(item: &Traced) -> String {
-    [&item.file].into_iter().chain(&item.also).map(String::as_str).collect::<Vec<_>>().join(", ")
-}
-
-fn name(item: &Traced) -> String {
-    let class = format!("{:?}", item.claim.class).to_lowercase();
-    match &item.claim.of {
-        Some(of) => format!("{class} {} ({of})", item.claim.text),
-        None => format!("{class} {}", item.claim.text),
-    }
-}
-
 fn main() -> anyhow::Result<ExitCode> {
     agent_sessions::allow_closed_pipe();
     let cli = Cli::parse();
+    // A build that asks must not take a failure for a finding.
+    let checks = matches!(cli.command, Command::Check { .. });
+    match run(cli) {
+        Err(error) if checks => {
+            eprintln!("the check failed: {error:#}");
+            Ok(ExitCode::from(2))
+        }
+        done => done,
+    }
+}
+
+fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let mut payload = String::new();
     if matches!(cli.command, Command::Hook { .. } | Command::Nudge { .. } | Command::Gate) {
         std::io::stdin().read_to_string(&mut payload)?;
@@ -261,7 +139,13 @@ fn main() -> anyhow::Result<ExitCode> {
     let repo = repo.canonicalize().with_context(|| format!("{} is not a folder", repo.display()))?;
     match cli.command {
         Command::Audit { which, json, markdown } => {
-            let found = reports(&repo, &which)?;
+            let found = reports(&repo, which.session.as_deref(), which.all);
+            if found.is_empty() {
+                bail!(match nothing(&repo, which.session.as_deref()) {
+                    Nothing::Named => NAMELESS.to_owned(),
+                    Nothing::Written(why) => why,
+                });
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&found)?);
             } else if markdown {
@@ -271,23 +155,50 @@ fn main() -> anyhow::Result<ExitCode> {
             }
         }
         Command::Check { which } => {
-            let found = reports(&repo, &which)?;
-            let mut clean = true;
-            for (item, why) in found.iter().flat_map(wrong) {
-                [&item.file].into_iter().chain(&item.also).for_each(|file| println!("{file}: {}: {why}", name(item)));
-                clean = false;
-            }
-            for misfit in found.iter().flat_map(|report| &report.misfits) {
-                println!("{}:{}: {}: {}", misfit.file, misfit.line, misfit.name, misfit.why);
-                clean = false;
-            }
-            return Ok(if clean { ExitCode::SUCCESS } else { ExitCode::FAILURE });
+            return Ok(check(&repo, which.session.as_deref(), &reports(&repo, which.session.as_deref(), which.all)));
         }
         Command::Blame { file } => blame(&repo, &file)?,
-        Command::Gate => gate(given.then_some(repo.as_path()), &payload)?,
+        Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload)?,
         Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+const NAMELESS: &str = "the code that was written names no package and no import";
+
+/// Prints what is wrong. Finding nothing means something only when there was
+/// something to look at.
+fn check(repo: &Path, only: Option<&str>, reports: &[Report]) -> ExitCode {
+    let mut clean = true;
+    for (finding, why) in reports.iter().flat_map(|report| wrong(&report.findings)) {
+        let item = &finding.traced;
+        [&item.file].into_iter().chain(&item.also).for_each(|file| println!("{file}: {}: {why}{}", name(item), by(finding.subagent.as_ref())));
+        clean = false;
+    }
+    for misfit in reports.iter().flat_map(|report| &report.misfits) {
+        println!("{}:{}: {}: {}{}", misfit.file, misfit.line, misfit.name, misfit.why, by(misfit.subagent.as_ref()));
+        clean = false;
+    }
+    for why in reports.iter().filter_map(|report| report.calls_unchecked.as_ref()).collect::<BTreeSet<_>>() {
+        eprintln!("calls were not checked: {why}");
+    }
+    if !clean {
+        return ExitCode::FAILURE;
+    }
+    if reports.is_empty() {
+        match nothing(repo, only) {
+            Nothing::Named => {
+                eprintln!("nothing to check: {NAMELESS}");
+                return ExitCode::SUCCESS;
+            }
+            Nothing::Written(why) => eprintln!("nothing was checked: {why}"),
+        }
+    } else if blind(reports) {
+        eprintln!("nothing was checked: no package or import could be looked up. Are the packages installed?");
+    } else {
+        return ExitCode::SUCCESS;
+    }
+    ExitCode::from(2)
 }
 
 /// The audit for the people who read the pull request.
@@ -301,18 +212,30 @@ fn page(reports: &[Report]) -> String {
         1 => out.push_str("1 method could not be decided.\n"),
         many => out.push_str(&format!("{many} methods could not be decided.\n")),
     }
+    match reports.iter().map(|report| report.subagents).sum() {
+        0 => {}
+        1 => out.push_str("1 subagent wrote a part of it.\n"),
+        many => out.push_str(&format!("{many} subagents wrote a part of it.\n")),
+    }
     let mut table = |title: &str, rows: Vec<String>| {
         if !rows.is_empty() {
             out.push_str(&format!("\n**{title}**\n\n| What | Where | |\n| --- | --- | --- |\n{}", rows.concat()));
         }
     };
-    let mut bad: Vec<String> = reports.iter().flat_map(wrong).map(|(item, why)| format!("| `{}` | `{}` | {} |\n", cell(&name(item)), cell(&places(item)), cell(why))).collect();
-    bad.extend(reports.iter().flat_map(|report| &report.misfits).map(|misfit| format!("| `{}` | `{}:{}` | {} |\n", cell(&misfit.name), cell(&misfit.file), misfit.line, cell(&misfit.why))));
+    let mut bad: Vec<String> = reports.iter().flat_map(|report| wrong(&report.findings)).map(|(finding, why)| format!("| `{}` | `{}` | {}{} |\n", cell(&name(&finding.traced)), cell(&places(&finding.traced)), cell(why), by(finding.subagent.as_ref()))).collect();
+    bad.extend(reports.iter().flat_map(|report| &report.misfits).map(|misfit| format!("| `{}` | `{}:{}` | {}{} |\n", cell(&misfit.name), cell(&misfit.file), misfit.line, cell(&misfit.why), by(misfit.subagent.as_ref()))));
     table("Does not match the installed packages", bad);
     let old = reports.iter().flat_map(|report| &report.dated).map(|item| format!("| `{} ({})` | `{}:{}` | {} |\n", cell(&item.name), cell(&item.of), cell(&item.file), item.line, item.note.as_deref().unwrap_or_default().replace('|', "\\|")));
     table("Works, but the installed version has deprecated it", old.collect());
     let open = reports.iter().flat_map(|report| &report.findings).filter(|finding| open(finding) && !finding.traced.ran);
     table("Read these first: not confirmed, and nothing ran after they were written", open.map(|finding| format!("| `{}` | `{}` | |\n", cell(&name(&finding.traced)), cell(&finding.traced.file))).collect());
+    let unchecked = |of: fn(&Report) -> Option<&String>| reports.iter().filter_map(of).collect::<BTreeSet<_>>();
+    for why in unchecked(|report| report.calls_unchecked.as_ref()) {
+        out.push_str(&format!("\nCalls were not checked: {why}.\n"));
+    }
+    for why in unchecked(|report| report.dated_unchecked.as_ref()) {
+        out.push_str(&format!("\nDeprecated names were not checked: {why}.\n"));
+    }
     let sessions = match reports {
         [one] => format!("session `{}`", short(&one.session)),
         many => format!("{} sessions", many.len()),
@@ -327,6 +250,11 @@ fn print(report: &Report) {
     let told = count(|origin| *origin == Origin::Told);
     println!("{} {}", report.agent, report.session);
     println!("  {} claims: {read} read, {told} told, {heart} by heart", report.findings.len());
+    match report.subagents {
+        0 => {}
+        1 => println!("  1 subagent wrote a part of it"),
+        many => println!("  {many} subagents wrote a part of it"),
+    }
     let faded = count(|origin| matches!(origin, Origin::Read { faded: true, .. }));
     if faded > 0 {
         println!("  {faded} of the read ones were last seen before a compaction");
@@ -337,7 +265,7 @@ fn print(report: &Report) {
             .iter()
             .filter(|finding| finding.mended == mended && (finding.traced.origin == Origin::Heart) == heart)
             .filter_map(|finding| Some((finding, pick(finding.check.as_ref()?)?)))
-            .map(|(finding, detail)| format!("    {}  {}{detail}", name(&finding.traced), places(&finding.traced)))
+            .map(|(finding, detail)| format!("    {}  {}{detail}{}", name(&finding.traced), places(&finding.traced), by(finding.subagent.as_ref())))
             .collect();
         if !rows.is_empty() {
             println!("\n  {title} ({})", rows.len());
@@ -352,7 +280,7 @@ fn print(report: &Report) {
     section("read or told, and wrong all the same", false, false, &missing);
     if !report.misfits.is_empty() {
         println!("\n  called in a way the installed package does not take ({})", report.misfits.len());
-        report.misfits.iter().for_each(|misfit| println!("    {}  {}:{}  {}", misfit.name, misfit.file, misfit.line, misfit.why));
+        report.misfits.iter().for_each(|misfit| println!("    {}  {}:{}  {}{}", misfit.name, misfit.file, misfit.line, misfit.why, by(misfit.subagent.as_ref())));
     }
     section("by heart, wrong at first, fixed since", true, true, &missing);
     if !report.dated.is_empty() {
@@ -365,36 +293,74 @@ fn print(report: &Report) {
         let rows: Vec<&Finding> = report.findings.iter().filter(|finding| !finding.mended && wanted(finding)).collect();
         if !rows.is_empty() {
             println!("\n  {title} ({})", rows.len());
-            rows.iter().for_each(|finding| println!("    {}  {}", name(&finding.traced), finding.traced.file));
+            rows.iter().for_each(|finding| println!("    {}  {}{}", name(&finding.traced), finding.traced.file, by(finding.subagent.as_ref())));
         }
     }
     let holds = report.findings.iter().filter(|finding| matches!(finding.check, Some(Verdict::Holds(_)))).count();
     println!("\n  by heart, and right: {holds}");
     match undecided(report) {
-        0 => println!(),
-        count => println!("  by heart, not decided: {count} method{} (listed by --json)\n", if count == 1 { "" } else { "s" }),
+        0 => {}
+        count => println!("  by heart, not decided: {count} method{} (listed by --json)", if count == 1 { "" } else { "s" }),
     }
+    if let Some(why) = &report.calls_unchecked {
+        println!("  calls were not checked: {why}");
+    }
+    if let Some(why) = &report.dated_unchecked {
+        println!("  deprecated names were not checked: {why}");
+    }
+    println!();
 }
 
 /// Something deprecated on one line, with what the package says to use.
 fn outdated(item: &Dated) -> String {
     let note = item.note.as_ref().map(|note| format!("  {note}")).unwrap_or_default();
-    format!("{} ({})  {}:{}{note}", item.name, item.of, item.file, item.line)
+    format!("{} ({})  {}:{}{note}{}", item.name, item.of, item.file, item.line, by(item.subagent.as_ref()))
 }
 
 fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
-    let path = file.canonicalize().with_context(|| format!("cannot read {}", file.display()))?;
-    let relative = path.strip_prefix(repo).context("the file is outside the repository")?.to_string_lossy().into_owned();
-    let code = std::fs::read_to_string(&path)?;
-    let mut claims: BTreeMap<claim::Claim, Finding> = BTreeMap::new();
-    for report in reports(repo, &Which { session: None, all: true })?.into_iter().rev() {
-        for finding in report.findings {
-            // Claims are traced at their first use, which may be another file.
-            claims.entry(finding.traced.claim.clone()).or_insert(finding);
+    // As seen from here, or else from the repository that was asked for. This
+    // folder may have a file of the same name.
+    let found: Vec<PathBuf> = [file.to_path_buf(), repo.join(file)].iter().filter_map(|path| path.canonicalize().ok()).collect();
+    let path = found.iter().find(|path| path.starts_with(repo)).or(found.first()).with_context(|| format!("cannot read {}", file.display()))?;
+    let Ok(relative) = path.strip_prefix(repo) else { bail!("{} is outside {}", path.display(), repo.display()) };
+    let relative = relative.to_string_lossy().into_owned();
+    let code = std::fs::read_to_string(path)?;
+    let own = own_names(repo);
+    let own = |name: &str| own.contains(name);
+    let mut works = works(repo, &instructions(repo), &own, |_| true);
+    if works.is_empty()
+        && let Nothing::Written(why) = nothing(repo, None)
+    {
+        bail!(why);
+    }
+    // Who wrote a claim here says where it came from, and the first of them.
+    // Without one it came with the code from another file.
+    works.sort_by(|a, b| a.at.cmp(&b.at));
+    let placed = claim::placed(&relative, &code);
+    let wanted: HashSet<&claim::Claim> = placed.iter().map(|(claim, _)| claim).collect();
+    for work in &mut works {
+        work.wrote.retain(|file, _| *file == relative);
+        work.findings.retain(|finding| wanted.contains(&finding.traced.claim));
+    }
+    let mut claims: BTreeMap<claim::Claim, (bool, usize)> = BTreeMap::new();
+    for (at, work) in works.iter().enumerate() {
+        for Finding { traced, .. } in &work.findings {
+            let here = traced.file == relative || traced.also.contains(&relative);
+            let known = claims.entry(traced.claim.clone()).or_insert((here, at));
+            if here && !known.0 {
+                *known = (here, at);
+            }
         }
     }
+    for (at, work) in works.iter_mut().enumerate() {
+        work.findings.retain(|finding| claims[&finding.traced.claim].1 == at);
+        for finding in &mut work.findings {
+            (finding.traced.file, finding.traced.also) = (relative.clone(), Vec::new());
+        }
+    }
+    verify(&mut works, repo, &own);
+    let claims: BTreeMap<&claim::Claim, &Finding> = works.iter().flat_map(|work| &work.findings).map(|finding| (&finding.traced.claim, finding)).collect();
     let color = std::io::stdout().is_terminal();
-    let placed = claim::placed(&relative, &code);
     for (at, line) in code.lines().enumerate() {
         let own = placed.iter().filter(|(_, line)| *line == at + 1).filter_map(|(claim, _)| claims.get(claim));
         let found = own.max_by_key(|finding| match (&finding.traced.origin, &finding.check) {
@@ -427,6 +393,9 @@ fn wishes(host: &Host) -> Vec<(Moment, String)> {
     if matches!(host.id, "claude" | "codex") {
         out.push((Moment::Stop, "gate".into()));
     }
+    if host.id == "claude" {
+        out.push((Moment::HelperStop, "gate".into()));
+    }
     out
 }
 
@@ -439,11 +408,10 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
     }
     let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
     let Some(session) = hook::moment(agent, &payload) else { return Ok(None) };
-    let EventKind::Call { name: tool, input, .. } = &session.events[0].kind else { return Ok(None) };
     let cwd = session.cwd.clone().unwrap_or_else(|| ".".into()).canonicalize()?;
     let mut lines = Vec::new();
-    for action in actions(tool, input) {
-        let Action::Write { path, added, .. } = action else { continue };
+    for action in just_done(session, &payload, &cwd) {
+        let Action::Write { path, added, removed } = action else { continue };
         let Some(folder) = cwd.join(&path).parent().filter(|folder| folder.is_dir()).map(Path::to_path_buf) else { continue };
         let repo = hook::project(&folder);
         // Without a `.git` the project is where the agent stands.
@@ -457,11 +425,13 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
             let item = Traced { claim, file: file.clone(), also: Vec::new(), origin: Origin::Heart, ran: false };
             let path = if item.claim.class == claim::Class::Symbol { item.claim.of.as_deref() } else { Some(item.claim.text.as_str()) };
             let ours = || path.is_some_and(|path| own::owns(&repo, claim::Language::Script, path, &file));
-            if !sure(&item) || !wrote(&added, &repo, &file, line) || !seen.insert(item.claim.clone()) || ours() {
+            // An edit may only repeat a line, to say where it belongs.
+            let new = wrote(&added, &repo, &file, line) && !wrote(&removed, &repo, &file, line);
+            if !sure(&item) || !new || !seen.insert(item.claim.clone()) || ours() {
                 continue;
             }
             if let Verdict::Missing(why) = installed.check(&item) {
-                lines.push(finding(&item, &why, &installed));
+                lines.push(finding(&item, &why, None, &installed));
             }
         }
     }
@@ -469,69 +439,42 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
     Ok(text.map(|text| agent_sessions::reply::reply(agent, &payload, &text)))
 }
 
+/// What the call in a payload did. Which lines a shell command wrote depends on
+/// what the agent saw before it, so without its log nothing is said about them.
+fn just_done(moment: Session, payload: &serde_json::Value, cwd: &Path) -> Vec<Action> {
+    let EventKind::Call { name, input, .. } = &moment.events[0].kind else { return Vec::new() };
+    let done = actions(name, input);
+    if !done.iter().any(|action| matches!(action, Action::Shell { command } if typed(command, cwd).is_some())) {
+        return writes(&moment, 0, cwd);
+    }
+    let Some(mut session) = log_of(payload) else { return done };
+    // This very call may be in the log already.
+    let now = session.events.iter().position(|event| matches!(&event.kind, EventKind::Call { id, .. } if payload["tool_use_id"] == id.as_str())).unwrap_or(session.events.len());
+    session.events.truncate(now);
+    session.events.extend(moment.events);
+    writes(&session, now, cwd)
+}
+
+/// The log of the agent that a payload comes from, which may be a subagent.
+fn log_of(payload: &serde_json::Value) -> Option<Session> {
+    let main = PathBuf::from(payload["transcript_path"].as_str()?);
+    let log = match payload["agent_id"].as_str() {
+        Some(id) => helpers(&main).into_iter().find(|log| log.file_stem().is_some_and(|name| name.to_string_lossy() == format!("agent-{id}")))?,
+        None => main,
+    };
+    parsed(&log).ok().filter(|session| session.events.iter().any(|event| matches!(event.kind, EventKind::Call { .. })))
+}
+
+/// The log of an agent whose hooks name one.
+fn parsed(log: &Path) -> anyhow::Result<Session> {
+    let codex = log.file_name().is_some_and(|name| name.to_string_lossy().starts_with("rollout-"));
+    if codex { parse::codex(log) } else { parse::claude(log) }
+}
+
 /// One mistake on one line, with the way out when the package shows it.
-fn finding(item: &Traced, why: &str, installed: &Installed) -> String {
+fn finding(item: &Traced, why: &str, subagent: Option<&String>, installed: &Installed) -> String {
     let hint = installed.hint(item).map(|hint| format!(". {hint}")).unwrap_or_default();
-    format!("- {} in {}: {why}{hint}", name(item), places(item))
-}
-
-/// Reads a stop hook's payload and answers in the shape Claude Code expects.
-fn gate(repo: Option<&Path>, payload: &str) -> anyhow::Result<()> {
-    let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
-    // Already sent back once: let the agent finish instead of looping.
-    if payload["stop_hook_active"] == true {
-        return Ok(());
-    }
-    let Some(file) = payload["transcript_path"].as_str().map(PathBuf::from) else { return Ok(()) };
-    let codex = file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("rollout-"));
-    let session = if codex { agent_sessions::parse::codex(&file)? } else { agent_sessions::parse::claude(&file)? };
-    // A hook runs wherever the agent last went, which may be a folder inside
-    // the project. The session began in the project itself.
-    let repo = repo.or(session.cwd.as_deref()).unwrap_or(Path::new(".")).canonicalize().context("the session's folder")?;
-    let repo = repo.as_path();
-    // Reading the project and starting its compiler takes seconds, and this
-    // runs after every answer.
-    let mark = format!("{} {:016x}", session.id, fingerprint(&session, repo));
-    let checked = checked(repo);
-    if std::fs::read_to_string(&checked).is_ok_and(|last| last == mark) {
-        return Ok(());
-    }
-    let own = own_names(repo);
-    let mut reports: Vec<Report> = report(&session, repo, &instructions(repo), |name| own.contains(name)).into_iter().collect();
-    if !reports.is_empty() {
-        verify(&mut reports, repo, &own);
-    }
-    let installed = Installed::new(repo);
-    let mut lines: Vec<String> = reports.iter().flat_map(wrong).map(|(item, why)| finding(item, why, &installed)).collect();
-    lines.extend(reports.iter().flat_map(|report| &report.misfits).map(|misfit| format!("- {} in {}:{}: {}", misfit.name, misfit.file, misfit.line, misfit.why)));
-    let old: Vec<String> = reports.iter().flat_map(|report| &report.dated).map(|item| format!("- {}", outdated(item))).collect();
-    let part = |title: &str, lines: Vec<String>| (!lines.is_empty()).then(|| format!("{title}:\n{}", lines.join("\n")));
-    let parts = [
-        part("The installed packages disagree with what you wrote. Look each one up, then fix it", lines),
-        part("These work, but the installed version has deprecated them. Use what it has now, or tell the user why not", old),
-    ];
-    let reason = parts.into_iter().flatten().collect::<Vec<_>>().join("\n\n");
-    if !reason.is_empty() {
-        println!("{}", serde_json::json!({ "decision": "block", "reason": reason }));
-    }
-    std::fs::create_dir_all(checked.parent().context("the store has no folder")?)?;
-    std::fs::write(&checked, mark).with_context(|| format!("cannot write {}", checked.display()))
-}
-
-/// What the files a session wrote hold now.
-fn fingerprint(session: &Session, repo: &Path) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for file in written(session, repo).keys() {
-        (file, std::fs::read(repo.join(file)).ok()).hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
-/// Where the gate keeps which code it looked at last in this project.
-fn checked(repo: &Path) -> PathBuf {
-    let mut hasher = DefaultHasher::new();
-    repo.hash(&mut hasher);
-    hook::root().join("byheart-checked").join(format!("{:016x}", hasher.finish()))
+    format!("- {} in {}: {why}{}{hint}", name(item), places(item), by(subagent))
 }
 
 #[cfg(test)]
@@ -543,49 +486,18 @@ mod tests {
     fn a_method_nobody_can_place_is_counted_not_listed() {
         let finding = |class, text: &str| {
             let traced = Traced { claim: Claim::of(class, text, "x"), file: "a.ts".into(), also: Vec::new(), origin: Origin::Heart, ran: false };
-            Finding { traced, check: Some(Verdict::Open), mended: false }
+            Finding { traced, check: Some(Verdict::Open), mended: false, decided: false, subagent: None }
         };
         let findings = vec![finding(Class::Method, "toEqual"), finding(Class::Method, "atan2"), finding(Class::Url, "https://api.example.com/v2")];
-        let report = Report { agent: "x".into(), session: "0a1b2c3d-0000-4000-8000-000000000000".into(), at: None, findings, misfits: Vec::new(), dated: vec![Dated { file: "a.ts".into(), line: 4, name: "email".into(), of: "zod".into(), note: Some("Use `z.email()` instead.".into()) }], wrote: BTreeMap::new() };
+        let report = Report { agent: "x".into(), session: "0a1b2c3d-0000-4000-8000-000000000000".into(), at: None, subagents: 2, findings, misfits: Vec::new(), dated: vec![Dated { file: "a.ts".into(), line: 4, name: "email".into(), of: "zod".into(), note: Some("Use `z.email()` instead.".into()), subagent: None }], calls_unchecked: Some("TypeScript gave no answer".into()), dated_unchecked: Some("TypeScript was not found".into()) };
         assert_eq!(undecided(&report), 2);
         let page = page(&[report]);
         assert!(page.contains("api.example.com") && !page.contains("toEqual") && page.contains("3 of 3") && page.contains("2 methods could not be decided."), "{page}");
         assert!(page.contains("| `email (zod)` | `a.ts:4` | Use `z.email()` instead. |"), "{page}");
+        assert!(page.contains("2 subagents wrote a part of it.") && page.contains("\nCalls were not checked: TypeScript gave no answer.\n\nDeprecated names were not checked: TypeScript was not found.\n"), "{page}");
         assert!(page.contains("From the log of session `0a1b2c3d`, by"), "{page}");
         for id in ["rollout-2026-01-01T00-00-00-0a1b2c3d", "20260101-100000-aaaa", "019b5a10-1111-7000-8000-000000000000", "0a1b2c3d-0000-4000-8000-000000000000/main"] {
             assert_eq!(short(id), id, "others may start like it");
         }
-    }
-
-    #[test]
-    fn a_mistake_counts_wherever_it_still_stands() {
-        let repo = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(repo.path().join("node_modules/hono")).unwrap();
-        std::fs::write(repo.path().join("node_modules/hono/index.d.ts"), "export declare class Hono {}").unwrap();
-        let wrong = "import { getInfo } from 'hono';";
-        std::fs::write(repo.path().join("a.ts"), "").unwrap();
-        std::fs::write(repo.path().join("b.ts"), wrong).unwrap();
-        let judged = |origin: Origin, also: &[&str]| {
-            let traced = Traced { claim: Claim::of(Class::Symbol, "getInfo", "hono"), file: "a.ts".into(), also: also.iter().map(ToString::to_string).collect(), origin, ran: false };
-            let mut finding = Finding { traced, check: None, mended: false };
-            judge(&mut finding, repo.path(), &mut Installed::new(repo.path()));
-            (matches!(finding.check, Some(Verdict::Missing(_))), finding.mended, places(&finding.traced))
-        };
-        let read = || Origin::Read { source: "$ npx tsc".into(), faded: false };
-        assert_eq!(judged(Origin::Heart, &["b.ts"]), (true, false, "b.ts".into()), "fixed in one file, wrong in the other");
-        assert_eq!(judged(Origin::Heart, &[]), (true, true, "a.ts".into()));
-        assert_eq!(judged(read(), &["b.ts"]), (true, false, "b.ts".into()), "an error names it too");
-        assert_eq!(judged(read(), &[]), (false, false, "a.ts".into()));
-    }
-
-    #[test]
-    fn a_mistake_that_left_the_file_no_longer_stands() {
-        let repo = tempfile::tempdir().unwrap();
-        let item = Traced { claim: Claim::of(Class::Symbol, "eq", "orm/core"), file: "a.ts".into(), also: Vec::new(), origin: Origin::Heart, ran: false };
-        assert!(!standing(repo.path(), &item), "a deleted file claims nothing");
-        std::fs::write(repo.path().join("a.ts"), "import { eq, table } from 'orm/core';").unwrap();
-        assert!(standing(repo.path(), &item));
-        std::fs::write(repo.path().join("a.ts"), "import { eq } from 'orm';\nimport { table } from 'orm/core';").unwrap();
-        assert!(!standing(repo.path(), &item));
     }
 }

@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use agent_sessions::shell;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::comments::blank;
+use crate::comments::{Plain, Tags, read};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Class {
     Package,
@@ -26,7 +27,7 @@ pub enum Class {
     Flag,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Claim {
     pub class: Class,
     pub text: String,
@@ -101,7 +102,15 @@ static MANIFEST: LazyLock<Regex> = LazyLock::new(|| {
 static PINNED: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"(?m)(?:uses:\s*([\w.-]+/[\w./-]+)@(v?[\w.]+)|^FROM\s+([\w./-]+):([\w.-]+)|^([\w.-]+)==([\w.]+)\s*$|^\s*([\w.-]+\.[\w./-]+)\s+(v\d[\w.+-]*))")
 });
-static FLAG: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?:^|\s)([a-z][\w-]+)[^\n|;&"]*?\s(--[a-z][a-z0-9-]{2,})"#));
+static FLAG: LazyLock<Regex> = LazyLock::new(|| regex(r"^--[a-z][a-z0-9-]{2,}"));
+static TOOL: LazyLock<Regex> = LazyLock::new(|| regex(r"^[a-z][\w.+-]*$"));
+// `- run: pnpm install` in a workflow, and `RUN pnpm install` in an image.
+static KEY: LazyLock<Regex> = LazyLock::new(|| regex(r#"^\s*(?:-\s+)*["']?([\w.-]+)["']?:(?:\s+(?:[|>][+-]?\s*$)?|$)"#));
+static INSTRUCTION: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s*(?:HEALTHCHECK\s.*)?\b([A-Z]+)\s+"));
+static ITEM: LazyLock<Regex> = LazyLock::new(|| regex(r"^\s*(?:-\s+)?"));
+/// A command inside another one, the innermost first.
+static INNER: LazyLock<Regex> = LazyLock::new(|| regex(r"\$\(([^()]+)\)"));
+static RECIPE: LazyLock<Regex> = LazyLock::new(|| regex(r"^\t[@+-]*"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| regex(r"[A-Za-z_$][\w$]*"));
 
 const NODE: &[&str] = &[
@@ -110,7 +119,8 @@ const NODE: &[&str] = &[
     "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi",
     "worker_threads", "zlib",
 ];
-const RUST_OWN: &[&str] = &["std", "core", "alloc", "crate", "self", "super"];
+// What comes with the compiler, and the words for the crate itself.
+const RUST_OWN: &[&str] = &["std", "core", "alloc", "proc_macro", "test", "crate", "self", "super"];
 const PYTHON_OWN: &[&str] = &[
     "__future__", "__main__", "_thread", "abc", "aifc", "annotationlib", "argparse", "array", "ast", "asynchat", "asyncio", "asyncore", "atexit",
     "audioop", "base64", "bdb", "binascii", "bisect", "builtins", "bz2", "cProfile", "calendar", "cgi", "cgitb", "chunk", "cmath", "cmd", "code",
@@ -204,22 +214,28 @@ fn found(path: &str, code: &str) -> Found {
         config(path, code, &mut out);
         return out;
     }
-    // An import in a comment loads nothing.
-    let code = &*blank(code, language);
+    // An import in a comment or in a text loads nothing.
+    let plain = read(code, language, Tags::of(path));
     match language {
-        Language::Script => script(code, &mut out),
-        Language::Rust => rust(code, &mut out),
-        Language::Python => python(code, &mut out),
-        Language::Go => out.extend(GO_IMPORT.captures_iter(code).filter_map(|hit| hit.get(1)).map(|name| (Claim::new(Class::Package, name.as_str()), name.start()))),
+        Language::Script => script(&plain, &mut out),
+        Language::Rust => rust(&plain, &mut out),
+        Language::Python => python(&plain, &mut out),
+        Language::Go => out.extend(imports(&GO_IMPORT, &plain).filter_map(|hit| hit.get(1)).map(|name| (Claim::new(Class::Package, name.as_str()), name.start()))),
         Language::Config => {}
     }
-    let methods = METHOD.captures_iter(code).filter_map(|hit| hit.get(1));
+    let methods = METHOD.captures_iter(&plain.code).filter_map(|hit| hit.get(1));
     out.extend(methods.filter(|name| !COMMON.contains(&name.as_str())).map(|name| (Claim::new(Class::Method, name.as_str()), name.start())));
     out
 }
 
-fn script(code: &str, out: &mut Found) {
-    for hit in FROM.captures_iter(code).chain(LOADED.captures_iter(code)) {
+/// The imports a pattern finds. The path of one is a text too, so what counts
+/// is where it begins.
+fn imports<'a>(pattern: &'static Regex, plain: &'a Plain) -> impl Iterator<Item = regex::Captures<'a>> {
+    pattern.captures_iter(&plain.code).filter(|hit| hit.get(0).is_some_and(|all| !plain.quotes(all.end() - all.as_str().trim_start().len())))
+}
+
+fn script(plain: &Plain, out: &mut Found) {
+    for hit in imports(&FROM, plain).chain(imports(&LOADED, plain)) {
         let Some(path) = hit.get(2) else { continue };
         let Some(name) = package(path.as_str()) else { continue };
         out.push((Claim::new(Class::Package, name), path.start()));
@@ -245,10 +261,11 @@ fn items(list: &str, start: usize) -> impl Iterator<Item = (&str, usize)> {
     list.split(',').map(move |item| (item, start + item.as_ptr() as usize - list.as_ptr() as usize))
 }
 
-fn rust(code: &str, out: &mut Found) {
+fn rust(plain: &Plain, out: &mut Found) {
+    let code = plain.code.as_str();
     // `mod x;` makes `use x::...` the project's own.
     let mut own: Vec<&str> = code.lines().filter_map(|line| line.trim().trim_start_matches("pub ").strip_prefix("mod ")).map(|name| name.trim_end_matches([';', '{', ' '])).collect();
-    let uses: Vec<_> = RUST_USE.captures_iter(code).filter_map(|hit| Some((hit.get(1)?, hit.get(2)?))).collect();
+    let uses: Vec<_> = imports(&RUST_USE, plain).filter_map(|hit| Some((hit.get(1)?, hit.get(2)?))).collect();
     // So does `use std::fs;` for `use fs::File;`.
     own.extend(uses.iter().flat_map(|(_, path)| path.as_str().split([',', '{', '}'])).filter_map(|item| WORD.find_iter(item).last()).map(|word| word.as_str()));
     for (name, path) in uses {
@@ -270,9 +287,9 @@ fn rust(code: &str, out: &mut Found) {
     }
 }
 
-fn python(code: &str, out: &mut Found) {
+fn python(plain: &Plain, out: &mut Found) {
     let foreign = |name: &str| !PYTHON_OWN.contains(&name);
-    for hit in PYTHON_IMPORT.captures_iter(code) {
+    for hit in imports(&PYTHON_IMPORT, plain) {
         // `import a.b, c as d` names two packages.
         for (item, at) in hit.get(4).iter().flat_map(|list| items(list.as_str(), list.start())) {
             if let Some(name) = WORD.find(item).filter(|name| foreign(name.as_str())) {
@@ -308,11 +325,90 @@ fn config(path: &str, code: &str, out: &mut Found) {
     if path.ends_with(".json") || path.ends_with(".toml") {
         return;
     }
-    // Lines that are comments become empty and keep their place.
-    let commands: String = code.split_inclusive('\n').map(|line| if line.trim_start().starts_with('#') { line.chars().map(|c| if c == '\n' { '\n' } else { ' ' }).collect() } else { line.to_owned() }).collect();
-    for hit in FLAG.captures_iter(&commands) {
-        out.push((Claim::of(Class::Flag, &hit[2], &hit[1]), place(&hit)));
+    scripts(path, code).iter().for_each(|(start, script)| flags(script, *start, out));
+}
+
+/// The parts of a file that a shell runs, each with its place. Within a part,
+/// what is no command is blank.
+fn scripts(path: &str, code: &str) -> Vec<(usize, String)> {
+    const COMMANDS: [&str; 10] = ["run", "script", "before_script", "after_script", "command", "commands", "cmd", "RUN", "CMD", "ENTRYPOINT"];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let workflow = name.ends_with(".yml") || name.ends_with(".yaml");
+    let opens = if workflow { Some(&*KEY) } else if name.starts_with("Dockerfile") { Some(&*INSTRUCTION) } else { None };
+    let mut runs = name.ends_with(".sh");
+    let mut out = vec![(0, String::new())];
+    let mut at = 0;
+    for line in code.split_inclusive('\n') {
+        let mut from = 0;
+        if let Some(hit) = opens.and_then(|opens| opens.captures(line)) {
+            runs = COMMANDS.contains(&&hit[1]);
+            from = hit[0].len();
+            // A quote in the text before must not reach into a command.
+            out.push((at, String::new()));
+        } else if workflow {
+            from = ITEM.find(line).map_or(0, |item| item.end());
+        } else if name == "Makefile" {
+            from = RECIPE.find(line).map_or(0, |start| start.end());
+            runs = from > 0;
+        }
+        let from = if runs && !line.trim_start().starts_with('#') { from } else { line.trim_end_matches('\n').len() };
+        if let Some((_, script)) = out.last_mut() {
+            script.push_str(&" ".repeat(from.min(line.len())));
+            script.push_str(&line[from..]);
+        }
+        at += line.len();
     }
+    out.retain(|(_, script)| !script.trim().is_empty());
+    out
+}
+
+/// The flags in a script, each with the command that takes it. What a script
+/// prints or writes to a file is text.
+fn flags(script: &str, start: usize, out: &mut Found) {
+    let mut left = script.to_owned();
+    while let Some(hit) = INNER.captures(&left) {
+        let (all, inner) = (hit.get_match().range(), hit[1].to_owned());
+        left.replace_range(all.start + 1..all.end, &"_".repeat(all.len() - 1));
+        flags(&inner, start + all.start + 2, out);
+    }
+    let (commands, files) = shell::parse(&left);
+    for text in files.iter().map(|file| file.body.as_str()).filter(|text| text.contains("--")) {
+        left = left.replacen(text, &" ".repeat(text.len()), 1);
+    }
+    let mut from = 0;
+    for command in commands {
+        let tool = tool(&command.words).filter(|(_, name)| !matches!(*name, "echo" | "printf"));
+        // What follows a bare `--` is for another program.
+        let end = command.words.iter().position(|word| word == "--").unwrap_or(command.words.len());
+        for (place, word) in command.words.iter().enumerate().filter(|(_, word)| word.contains("--")) {
+            let flag = FLAG.find(word).map(|flag| flag.as_str());
+            let needle = flag.unwrap_or(word);
+            let Some(at) = left[from..].find(needle).map(|at| from + at) else { continue };
+            from = at + needle.len();
+            if let (Some((_, name)), Some(flag)) = (tool.filter(|(own, _)| (*own..end).contains(&place)), flag) {
+                out.push((Claim::of(Class::Flag, flag, name), start + at));
+            }
+        }
+    }
+}
+
+/// The program that a command runs and its place, behind the ones that only
+/// start it. `None` for a script of the project and for what only the shell can tell.
+fn tool(words: &[String]) -> Option<(usize, &str)> {
+    const STARTERS: [&str; 9] = ["elif", "until", "exec", "env", "nohup", "xargs", "command", "sudo", "as_root"];
+    let mut words = words.iter().map(String::as_str).enumerate();
+    let (place, program) = loop {
+        match words.next()? {
+            // `sudo -u name` takes a word of its own.
+            (_, "-u" | "-g") => drop(words.next()),
+            (_, "timeout") => drop(words.find(|(_, word)| !word.starts_with('-'))),
+            // `apk) apk add` in a `case` begins with its label.
+            (_, word) if word.starts_with('-') || word.ends_with(')') || word.contains('=') || STARTERS.contains(&word) => {}
+            found => break found,
+        }
+    };
+    let name = if program.starts_with('/') { program.rsplit('/').next()? } else { program };
+    TOOL.is_match(name).then_some((place, name))
 }
 
 #[cfg(test)]
@@ -349,6 +445,16 @@ mod tests {
     }
 
     #[test]
+    fn a_sample_in_a_text_imports_nothing() {
+        let code = "import { Real } from 'real';\nconst a = `import { x } from \"sample\";`;\nconst b = 'import \"sample/one\"';\nconst c = \"const { y } = require('sample')\";\nconst d = /import z from \"sample\"/;\nconst e = () => /require('sample')/;\nfunction f() { return /import \"sample\"/; }\n";
+        assert_eq!(read("guide.tsx", code), ["Package real", "Symbol real:Real"]);
+        let code = "const page = `\n<script>\nimport { x } from \"sample\";\n${[1].map(() => `${await import(\"inner\")} import \"sample\"`)}\n${{ a: { b: require('deep') } }.a}\nimport 'sample';\n</script>`;\nexport { last } from 'last';\n";
+        assert_eq!(read("page.mjs", code), ["Package deep", "Package inner", "Package last", "Symbol last:last"], "a placeholder holds real code");
+        assert_eq!(read("a.rs", "use real::A;\nconst T: &str = r#\"\nuse sample::B;\n\"#;\n"), ["Package real", "Symbol real:A"]);
+        assert_eq!(read("a.go", "import (\n\t\"github.com/a/real\"\n)\nvar s = `\nimport \"github.com/a/sample\"\n`\n"), ["Package github.com/a/real"]);
+    }
+
+    #[test]
     fn python_imports_end_with_their_line() {
         let code = "from fastapi import FastAPI\nfrom pydantic import BaseModel, Field  # why\nimport heapq, httpx as h, yaml\nfrom rich import (\n    box,\n    print as p,\n)\nfrom a import b, \\\n    c\n\"\"\"\nimport nothing\n\"\"\"\nfrom . import own\n";
         assert_eq!(
@@ -359,7 +465,7 @@ mod tests {
 
     #[test]
     fn rust_paths_and_own_modules() {
-        let code = "mod shell;\nuse shell::parse;\nuse std::{io::Read, fs};\nuse fs::File;\nuse tokio::{fs, sync::Mutex as Lock};\n";
+        let code = "mod shell;\nuse shell::parse;\nuse std::{io::Read, fs};\nuse fs::File;\nuse proc_macro::TokenStream;\nuse tokio::{fs, sync::Mutex as Lock};\n";
         assert_eq!(read("a.rs", code), ["Package tokio", "Symbol tokio:Mutex", "Symbol tokio:fs", "Symbol tokio:sync"]);
     }
 
@@ -374,6 +480,23 @@ mod tests {
         assert_eq!(read("package.json", "{\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"next\": \"^15.0.0\"\n  }\n}"), ["Version next:^15.0.0"]);
         assert_eq!(read("Cargo.toml", "edition = \"2024\"\nserde = { version = \"1.0\", features = [] }\n"), ["Version serde:1.0"]);
         assert_eq!(read(".github/ci.yml", "      - uses: actions/checkout@v4\n"), ["Version actions/checkout:v4"]);
+    }
+
+    #[test]
+    fn a_flag_belongs_to_its_command() {
+        let script = "#!/bin/sh\n# run brew --cask\nif systemctl --quiet is-active db; then sudo -u me apt --yes install x; fi\necho \"the installer offers brew --formula\nand --later\" --plain\ncat <<'EOF' > note.txt\nuse --locked here\nEOF\nDIR=$(brew --prefix) cargo build \\\n  --release --locked -- --nocapture\n./own.sh --mine; /usr/bin/git log --oneline=1 \"--stat\"\n";
+        assert_eq!(read("up.sh", script), ["Flag cargo:--locked", "Flag git:--oneline", "Flag brew:--prefix", "Flag systemctl:--quiet", "Flag cargo:--release", "Flag git:--stat", "Flag apt:--yes"]);
+        let mut lines: Vec<(String, usize)> = placed("up.sh", script).into_iter().map(|(claim, line)| (claim.text, line)).collect();
+        lines.sort_by_key(|(_, line)| *line);
+        assert_eq!(lines, [("--quiet", 3), ("--yes", 3), ("--prefix", 9), ("--release", 10), ("--locked", 10), ("--oneline", 11), ("--stat", 11)].map(|(flag, line)| (flag.to_owned(), line)));
+        assert_eq!(read("up.sh", "case \"$tool\" in\n  apk) as_root apk add --no-cache \"$@\" ;;\nesac\n"), ["Flag apk:--no-cache"]);
+        assert_eq!(read("up.sh", "timeout --foreground \"$T\" busctl call --user\ntimeout 5s own --dest x\nif s=$(timeout 6 sudo -n grd --system); then :; fi\n"), ["Flag own:--dest", "Flag grd:--system", "Flag busctl:--user"]);
+        let flow = "name: Use the --force, it's fine\njobs:\n  a:\n    steps:\n      - run: pnpm install --frozen-lockfile\n      - name: don't --skip\n        run: |\n          cd web\n          tool make --fast\n    script:\n      - helm lint --strict\n    note: |\n      call it with --more\n";
+        assert_eq!(read(".github/ci.yml", flow), ["Flag tool:--fast", "Flag pnpm:--frozen-lockfile", "Flag helm:--strict"]);
+        let image = "FROM --platform=linux/arm64 node:22\nRUN --mount=type=cache npm ci --omit=dev && \\\n  tool --clean\nCOPY --from=build /a /a\nHEALTHCHECK --interval=5s CMD curl --fail localhost\n";
+        assert_eq!(read("Dockerfile", image), ["Flag tool:--clean", "Flag curl:--fail", "Flag npm:--omit"]);
+        assert_eq!(read("Makefile", "FLAGS = tool --all\nbuild: x\n\t@cargo build --release\n"), ["Flag cargo:--release"]);
+        assert!(read("requirements.txt", "foo --hash=sha256:1\n").is_empty());
     }
 
     #[test]

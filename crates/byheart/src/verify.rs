@@ -1,18 +1,22 @@
 //! Checks what was written by heart against what is installed.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::LazyLock;
 
 use ignore::{WalkBuilder, WalkState};
+use regex::Regex;
 use semver::{Version, VersionReq};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::claim::{Class, Language, claims, language, package};
-use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, near, names};
+use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, near, names, plain};
 use crate::origin::{Traced, declared, holds};
 use crate::own::above;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", content = "detail", rename_all = "lowercase")]
 pub enum Verdict {
     /// Found in the installed code, at this place.
@@ -28,15 +32,15 @@ const MAX_FILES: usize = 4000;
 
 pub struct Installed {
     repo: PathBuf,
-    /// The locked versions of every crate, the newest last.
-    crates: HashMap<String, Vec<String>>,
+    /// What each Cargo.lock names, by the folder it stands in.
+    locks: RefCell<HashMap<PathBuf, Rc<Lock>>>,
     text: HashMap<PathBuf, Vec<String>>,
-    listed: HashMap<PathBuf, Option<BTreeSet<String>>>,
+    listed: HashMap<(PathBuf, String), Option<BTreeSet<String>>>,
 }
 
 impl Installed {
     pub fn new(repo: &Path) -> Self {
-        Self { repo: repo.to_path_buf(), crates: locked_crates(repo), text: HashMap::new(), listed: HashMap::new() }
+        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new() }
     }
 
     /// The verdict on one claim, seen from the file that makes it.
@@ -76,7 +80,7 @@ impl Installed {
                     match entry(dir, of[name.len()..].trim_start_matches('/')) {
                         Entry::Closed if at == 0 => return Verdict::Missing(format!("{name} has no entry point {of}")),
                         Entry::Types(file) => {
-                            if let Some(names) = self.listed.entry(file).or_insert_with_key(|file| names(file)) {
+                            if let Some(names) = self.listed.entry((file, of.to_owned())).or_insert_with_key(|(file, of)| names(file, of)) {
                                 return if names.contains(&claim.text) { Verdict::Holds(of.to_owned()) } else { Verdict::Missing(format!("not exported by {of}")) };
                             }
                         }
@@ -137,7 +141,7 @@ impl Installed {
             return Some(format!("It is exported by {}", quoted(found)));
         }
         let Entry::Types(file) = entry(&dir, of[name.len()..].trim_start_matches('/')) else { return None };
-        let close = near(&names(&file)?, &item.claim.text);
+        let close = near(&names(&file, of)?, &item.claim.text);
         (!close.is_empty()).then(|| format!("{of} has {}", quoted(close)))
     }
 
@@ -146,7 +150,7 @@ impl Installed {
         let family = name.trim_start_matches('@').split('/').next().unwrap_or_default();
         let scopes = above(&self.repo, file).map(|dir| dir.join(format!("node_modules/@{family}")));
         let scoped = scopes.filter_map(|scope| std::fs::read_dir(scope).ok()).flatten().filter_map(Result::ok).map(|entry| format!("@{family}/{}", entry.file_name().to_string_lossy()));
-        scoped.chain([family.to_owned()]).filter(|other| other != name).collect()
+        scoped.chain([family.to_owned()]).filter(|other| other != name && plain(other)).collect()
     }
 
     /// `None` when this ecosystem cannot be checked here, `Some(None)` when the
@@ -161,12 +165,15 @@ impl Installed {
                 Some(roots.iter().map(|root| root.join(name)).find(|dir| dir.is_dir()))
             }
             Language::Rust => {
-                if self.crates.is_empty() {
-                    return None;
+                let lock = self.lock(file)?;
+                let asked: Vec<Asked> = above(&self.repo, file).filter_map(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok()).flat_map(|text| asked(&text)).collect();
+                let renamed = asked.iter().find(|item| item.name.replace('-', "_") == name).and_then(|item| lock.find(&item.of));
+                match renamed.or_else(|| lock.find(name)) {
+                    Some((name, versions)) => versions.iter().rev().find_map(|version| registry(name, version)).map(Some),
+                    // A library whose name cannot be read here may be this one.
+                    None if asked.iter().any(|item| lock.libraries().absent.contains(&item.of)) => None,
+                    None => Some(None),
                 }
-                let key = name.replace('_', "-");
-                let Some((key, versions)) = self.crates.get_key_value(&key).or_else(|| self.crates.get_key_value(name)) else { return Some(None) };
-                versions.iter().rev().find_map(|version| registry(key, version)).map(Some)
             }
             Language::Python => {
                 let site = above(&self.repo, file).flat_map(|dir| [dir.join(".venv"), dir.join("venv")]).find_map(|dir| {
@@ -177,6 +184,14 @@ impl Installed {
             }
             Language::Go | Language::Config => None,
         }
+    }
+
+    /// The nearest lock file above a file. A Tauri app keeps its own below the
+    /// root, and a session may have begun above several projects.
+    fn lock(&self, file: &str) -> Option<Rc<Lock>> {
+        let dir = above(&self.repo, file).find(|dir| dir.join("Cargo.lock").is_file())?;
+        let mut locks = self.locks.borrow_mut();
+        Some(locks.entry(dir).or_insert_with_key(|dir| Rc::new(Lock::read(dir))).clone())
     }
 
     /// Where a package keeps its names: its own folder, and the one that
@@ -209,7 +224,7 @@ impl Installed {
             let text = manifest.and_then(|manifest| std::fs::read_to_string(manifest).ok()).unwrap_or_default();
             serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|json| json["version"].as_str().map(str::to_owned)).into_iter().collect()
         } else if item.file.ends_with(".toml") {
-            self.crates.get(name).cloned().unwrap_or_default()
+            self.lock(&item.file).and_then(|lock| lock.versions.get(name).cloned()).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -295,12 +310,99 @@ fn sources(dir: &Path) -> Vec<String> {
     if typed.is_empty() { files(&[".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts"]) } else { typed }
 }
 
-fn locked_crates(repo: &Path) -> HashMap<String, Vec<String>> {
-    let text = std::fs::read_to_string(repo.join("Cargo.lock")).unwrap_or_default();
-    let field = |block: &str, key: &str| block.lines().find_map(|line| line.strip_prefix(key)?.trim().strip_prefix("= ")).map(|value| value.trim_matches('"').to_owned());
-    let mut out: HashMap<String, Vec<String>> = HashMap::new();
-    for (name, version) in text.split("[[package]]").filter_map(|block| Some((field(block, "name")?, field(block, "version")?))) {
-        out.entry(name).or_default().push(version);
+/// The crates of a Cargo.lock.
+struct Lock {
+    /// The locked versions of every crate, the newest last.
+    versions: HashMap<String, Vec<String>>,
+    libraries: OnceCell<Libraries>,
+}
+
+/// What code calls each locked crate, where it says so itself.
+#[derive(Default)]
+struct Libraries {
+    /// The crate behind each library name.
+    crates: HashMap<String, String>,
+    /// The crates that are not on this machine.
+    absent: HashSet<String>,
+}
+
+impl Lock {
+    fn read(dir: &Path) -> Self {
+        let text = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
+        let mut versions: HashMap<String, Vec<String>> = HashMap::new();
+        for (name, version) in text.split("[[package]]").filter_map(|block| Some((field(block, "name")?, field(block, "version")?))) {
+            versions.entry(name).or_default().push(version);
+        }
+        Self { versions, libraries: OnceCell::new() }
+    }
+
+    /// A crate by the name that code or a manifest gives it.
+    fn find(&self, name: &str) -> Option<(&String, &Vec<String>)> {
+        let by = |name: &str| self.versions.get_key_value(name);
+        by(&name.replace('_', "-")).or_else(|| by(name)).or_else(|| by(self.libraries().crates.get(name)?))
+    }
+
+    /// Reading a manifest for every crate waits until a name is not a crate's.
+    fn libraries(&self) -> &Libraries {
+        self.libraries.get_or_init(|| {
+            let mut out = Libraries::default();
+            for (name, versions) in &self.versions {
+                let Some(dir) = versions.iter().rev().find_map(|version| registry(name, version)) else {
+                    out.absent.insert(name.clone());
+                    continue;
+                };
+                let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+                let library = manifest.split("\n[").find_map(|table| field(table.strip_prefix("lib]")?, "name"));
+                out.crates.extend(library.map(|library| (library, name.clone())));
+            }
+            out
+        })
+    }
+}
+
+/// The value of `key = "value"` in one table of a manifest or a lock file.
+fn field(table: &str, key: &str) -> Option<String> {
+    table.lines().find_map(|line| line.strip_prefix(key)?.trim().strip_prefix('=')).map(|value| unquoted(value).to_owned())
+}
+
+fn unquoted(text: &str) -> &str {
+    text.trim().trim_matches(['"', '\''])
+}
+
+/// A crate that a manifest asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct Asked {
+    /// What code calls it.
+    name: String,
+    /// What it is called where it comes from.
+    of: String,
+}
+
+static PACKAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[{,\s.])package\s*=\s*["']([^"']+)["']"#).expect("a valid pattern"));
+
+/// The dependencies in a manifest: `name = "1"`, `name.workspace = true`,
+/// `name = { package = "crate" }` and a table `[dependencies.name]`.
+fn asked(manifest: &str) -> Vec<Asked> {
+    let mut out: Vec<Asked> = Vec::new();
+    // Whether this table lists dependencies, or is one.
+    let (mut list, mut one) = (false, false);
+    for line in manifest.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
+        if let Some(table) = line.strip_prefix('[').and_then(|line| Some(line.split_once(']')?.0)) {
+            let (before, last) = table.rsplit_once('.').unwrap_or(("", table));
+            (list, one) = (unquoted(last).ends_with("dependencies"), before.trim_end().ends_with("dependencies"));
+            if one {
+                out.push(Asked { name: unquoted(last).to_owned(), of: unquoted(last).to_owned() });
+            }
+            continue;
+        }
+        // The features of a dependency may take several lines.
+        let key = line.split(['=', '.']).next().unwrap_or_default();
+        if list && line.contains('=') && !key.contains([']', '}', ',']) && out.last().is_none_or(|last| last.name != unquoted(key)) {
+            out.push(Asked { name: unquoted(key).to_owned(), of: unquoted(key).to_owned() });
+        }
+        if let Some((last, hit)) = out.last_mut().filter(|_| list || one).zip(PACKAGE.captures(line)) {
+            last.of = hit[1].to_owned();
+        }
     }
     out
 }
@@ -387,6 +489,14 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_may_call_a_crate_as_it_likes() {
+        let manifest = "[package]\nname = 'app'\npackage = 'no'\n\n[dependencies]\nplain = \"1\"\n# gone = { package = \"x\" }\none = { version = '1', package = 'first' } # why\ntwo.version = \"1\"\ntwo.package = \"second\"\nthree = { features = [\n  \"a\",\n], package = \"third\" }\n\"four\" = { workspace = true }\n\n[target.'cfg(unix)'.dev-dependencies.five]\nversion = \"1\"\npackage = \"fifth\"\n\n[features]\nsix = []\n\n[[bin]]\nname = \"seven\"\n\n[workspace.dependencies]\neight-a = { package=\"eighth\" }\n";
+        let found: Vec<(String, String)> = asked(manifest).into_iter().map(|item| (item.name, item.of)).collect();
+        let wanted = [("plain", "plain"), ("one", "first"), ("two", "second"), ("three", "third"), ("four", "four"), ("five", "fifth"), ("eight-a", "eighth")];
+        assert_eq!(found, wanted.map(|(name, of)| (name.to_owned(), of.to_owned())));
+    }
+
+    #[test]
     fn versions_fit_a_range_or_do_not() {
         for (range, version, npm, wanted) in [
             ("^0.30.0", "0.44.2", true, Some(false)),
@@ -454,7 +564,7 @@ mod tests {
             std::fs::write(path, text).unwrap();
         };
         write("react/index.js", "exports.useState = () => {};");
-        write("@types/react/index.d.ts", "export = React;\ndeclare namespace React { interface FormEvent {} }\n");
+        write("@types/react/index.d.ts", "export = React;\ndeclare namespace React { function useState(): void; interface FormEvent {} }\n");
         write("@acme/ui/index.js", "exports.Box = 1;");
         write("@types/acme__ui/index.d.ts", "export interface BoxProps {}\n");
         let mut installed = Installed::new(repo.path());
@@ -462,7 +572,8 @@ mod tests {
         assert!(matches!(check("useState", "react"), Verdict::Holds(_)));
         assert!(matches!(check("FormEvent", "react"), Verdict::Holds(_)));
         assert!(matches!(check("BoxProps", "@acme/ui"), Verdict::Holds(_)));
-        assert_eq!(check("Nothing", "react"), Verdict::Open);
+        assert_eq!(check("Nothing", "react"), Verdict::Missing("not exported by react".into()));
+        assert_eq!(check("useState", "react"), Verdict::Holds("react".into()));
     }
 
     #[test]

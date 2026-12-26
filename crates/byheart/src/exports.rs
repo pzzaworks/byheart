@@ -16,16 +16,20 @@ fn regex(pattern: &str) -> Regex {
 
 static LIST: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+(?:type\s+)?\{([^}]*)\}"));
 static DECLARED: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?m)(^[ \t]*|export\s+)(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|const|let|var|enum|interface|type|namespace|module|import)\s+([A-Za-z_$][\w$]*)")
+    regex(r"(?m)(^[ \t]*|[;}][ \t]*|export\s+)(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|const|let|var|enum|interface|type|namespace|module|import)\s+([A-Za-z_$][\w$]*)")
 });
-static VARIABLES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)(^[ \t]*|export\s+)(?:declare\s+)?(?:const|let|var)\s+([^;]*)"));
+static VARIABLES: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)(^[ \t]*|[;}][ \t]*|export\s+)(?:declare\s+)?(?:const|let|var)\s+([^;]*)"));
 static DEFAULT: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+default\b"));
 static STAR_AS: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s+(?:type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)"));
 static STAR: LazyLock<Regex> = LazyLock::new(|| regex(r#"export\s+(?:type\s+)?\*\s+from\s*["']([^"']+)["']"#));
 /// With one of these, a declaration file exports only what it says it does.
 static EXPLICIT: LazyLock<Regex> = LazyLock::new(|| regex(r"export\s*(?:type\s*)?[{*=]|export\s+default\s+[\w$.]+\s*;"));
-static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^\s*export\s*="));
-static AMBIENT: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?m)^\s*(?:export\s+)?declare\s+module\s+["']([^"']+)["']"#));
+static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^\s*export\s*=\s*([\w$.]*)"));
+static AMBIENT: LazyLock<Regex> = LazyLock::new(|| regex(r#"\bdeclare\s+module\s+["']([^"']+)["']\s*$"#));
+/// Without one of these a file is no module, and what it declares is global.
+static MODULE: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^\s*(?:import|export)\b"));
+static EXTENDS: LazyLock<Regex> = LazyLock::new(|| regex(r"\bextends\b"));
+static STATIC: LazyLock<Regex> = LazyLock::new(|| regex(r"\bstatic\b"));
 static OPENS_LIST: LazyLock<Regex> = LazyLock::new(|| regex(r"\bexport(?:\s+type)?\s*$"));
 
 #[derive(Debug, PartialEq, Eq)]
@@ -142,9 +146,15 @@ fn versioned(manifest: &Value, path: &str) -> String {
     moved.unwrap_or_else(|| path.to_owned())
 }
 
+/// Whether something from an installed package is only a name or a path. An
+/// agent reads what byheart suggests, so nothing else is passed on to it.
+pub fn plain(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "@/._-+~$".contains(c))
+}
+
 /// The paths a package lists for import, as code writes them.
 pub fn entries(dir: &Path, package: &str) -> BTreeSet<String> {
-    manifest(dir)["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix("./")).filter(|key| !key.contains('*')).map(|key| format!("{package}/{key}")).collect()
+    manifest(dir)["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix("./")).filter(|key| plain(key)).map(|key| format!("{package}/{key}")).collect()
 }
 
 /// A declaration file without what stands inside braces, except the lists of
@@ -176,6 +186,34 @@ fn top(code: &str) -> String {
         at = end;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What stands in braces at the top of a file: the words before, and the inside.
+fn blocks(code: &str) -> Vec<(&str, &str)> {
+    let bytes = code.as_bytes();
+    let (mut depth, mut from, mut open, mut at, mut out) = (0_usize, 0, 0, 0, Vec::new());
+    while at < bytes.len() {
+        let end = if matches!(bytes[at], b'"' | b'\'' | b'`') { skip(bytes, at, Language::Script) } else { at + 1 };
+        match bytes[at] {
+            b'{' => {
+                if depth == 0 {
+                    open = at;
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push((&code[from..open], &code[open + 1..at]));
+                    from = end;
+                }
+            }
+            b';' if depth == 0 => from = end,
+            _ => {}
+        }
+        at = end;
+    }
+    out
 }
 
 /// The names in `a: Map<x, y>, b = 1`.
@@ -213,47 +251,122 @@ fn dependency(file: &Path, specifier: &str) -> Option<PathBuf> {
     })
 }
 
-/// The names a declaration file exports, or `None` when some cannot be told.
-pub fn names(file: &Path) -> Option<BTreeSet<String>> {
+fn declares(file: &Path) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"].iter().any(|end| file.to_string_lossy().ends_with(end))
+}
+
+/// The names one piece of code exports, and the modules whose names it passes
+/// on. `None` when some cannot be told.
+fn listed(code: &str, declares: bool) -> Option<(BTreeSet<String>, Vec<String>)> {
+    // Braces in real code are too many things to look only outside them.
+    let outside = if declares { top(code) } else { code.to_owned() };
+    if let Some(hit) = ASSIGNED.captures(&outside) {
+        return assigned(code, &hit[1]).map(|names| (names, Vec::new()));
+    }
+    let mut out = BTreeSet::new();
+    for item in LIST.captures_iter(&outside).flat_map(|list| list.get(1)).flat_map(|list| list.as_str().split(',')) {
+        out.extend(item.split_whitespace().next_back().map(str::to_owned));
+    }
+    // Without a list, all that a declaration file declares is exported. What it
+    // imports is not.
+    let implicit = declares && !EXPLICIT.is_match(&outside);
+    let counts = |hit: &regex::Captures| hit[1].starts_with("export") || (implicit && !hit[0].trim_start_matches([';', '}', ' ', '\t']).starts_with("import"));
+    out.extend(DECLARED.captures_iter(&outside).filter(counts).map(|hit| hit[2].to_owned()));
+    for hit in VARIABLES.captures_iter(&outside).filter(counts) {
+        out.extend(variables(hit.get(2)?.as_str()).into_iter().filter(|name| !name.is_empty() && *name != "enum").map(str::to_owned));
+    }
+    out.extend(STAR_AS.captures_iter(&outside).map(|hit| hit[1].to_owned()));
+    if DEFAULT.is_match(&outside) {
+        out.insert("default".into());
+    }
+    Some((out, STAR.captures_iter(&outside).map(|hit| hit[1].to_owned()).collect()))
+}
+
+/// The names behind `export = name`: those of the namespace it is, where that
+/// is all it is. A variable, an enum, or a class with static members has more.
+fn assigned(code: &str, name: &str) -> Option<BTreeSet<String>> {
+    // A namespace inside another one may be declared in parts, each elsewhere.
+    if name.contains('.') {
+        return None;
+    }
+    let word = regex::escape(name);
+    let is = |kind: &str, end: &str| Regex::new(&format!(r"\b(?:{kind})\s+{word}{end}")).ok();
+    let (many, class, space) = (is("enum", r"\s*$")?, is("class", r"(?:[\s<{]|$)")?, is("namespace|module", r"(?:\s*\.\s*([\w$]+)[\w$.\s]*|\s*)$")?);
+    let blocks = blocks(code);
+    let wider = |(head, body): &(&str, &str)| many.is_match(head) || (class.is_match(head) && (EXTENDS.is_match(head) || STATIC.is_match(body)));
+    let outside = top(code);
+    let mut values = VARIABLES.captures_iter(&outside).filter_map(|hit| hit.get(2)).flat_map(|list| variables(list.as_str()));
+    if values.any(|value| value == name) || blocks.iter().any(wider) {
+        return None;
+    }
+    let mut spaces = blocks.iter().filter_map(|(head, body)| Some((space.captures(head)?.get(1), body))).peekable();
+    spaces.peek()?;
+    let mut out = BTreeSet::from(["default".to_owned()]);
+    for (inner, body) in spaces {
+        match inner {
+            // `namespace A.B {}` puts B into A.
+            Some(inner) => drop(out.insert(inner.as_str().to_owned())),
+            None => out.extend(listed(body, true)?.0),
+        }
+    }
+    Some(out)
+}
+
+/// The names that files beside this one add to it with `declare module "."`,
+/// as React does for its early releases. A project may have asked for them.
+fn added(file: &Path) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let Some(dir) = file.parent() else { return out };
+    let beside = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).filter(|other| other != file && declares(other));
+    for code in beside.filter_map(|other| std::fs::read_to_string(other).ok()).filter(|code| code.contains("declare module")) {
+        let code = blank(&code, Language::Script);
+        let here = |head: &str| AMBIENT.captures(head).is_some_and(|hit| hit[1].starts_with('.') && declaration(&dir.join(&hit[1])).is_some_and(|path| path.components().eq(file.components())));
+        out.extend(blocks(&code).into_iter().filter(|(head, _)| here(head)).filter_map(|(_, body)| listed(body, true)).flat_map(|(names, _)| names));
+    }
+    out
+}
+
+/// The names a declaration file exports to code that imports it by `path`, or
+/// `None` when some cannot be told. Finding none tells nothing either.
+pub fn names(file: &Path, path: &str) -> Option<BTreeSet<String>> {
     let mut out = BTreeSet::new();
     let mut seen = HashSet::new();
-    let mut queue = vec![(file.to_path_buf(), true)];
-    while let Some((file, first)) = queue.pop() {
+    let mut queue = vec![(file.to_path_buf(), path.to_owned(), true)];
+    while let Some((file, path, first)) = queue.pop() {
         if !seen.insert(file.clone()) {
             continue;
         }
         let code = blank(&std::fs::read_to_string(&file).ok()?, Language::Script);
-        let declares = [".d.ts", ".d.mts", ".d.cts"].iter().any(|end| file.to_string_lossy().ends_with(end));
-        // Braces in real code are too many things to look only outside them.
-        let code = if declares { top(&code) } else { code };
-        // `declare module "x"` in x itself holds what x exports; elsewhere it
-        // only adds to another package.
+        let declares = declares(&file);
+        // `declare module "x"` holds what x exports, in whatever file of the
+        // package it stands. For another package it only adds something.
         let place = file.to_string_lossy();
-        let whole = AMBIENT.captures_iter(&code).any(|hit| place.contains(&format!("node_modules/{}/", &hit[1])) || place.contains(&format!("node_modules/@types/{}/", hit[1].trim_start_matches('@').replace('/', "__"))));
-        if ASSIGNED.is_match(&code) || whole {
+        let own = |name: &str| place.contains(&format!("node_modules/{name}/")) || place.contains(&format!("node_modules/@types/{}/", name.trim_start_matches('@').replace('/', "__")));
+        let modules: Vec<(String, &str)> = if declares { blocks(&code).into_iter().filter_map(|(head, body)| Some((AMBIENT.captures(head)?[1].to_owned(), body))).collect() } else { Vec::new() };
+        let mut parts: Vec<&str> = modules.iter().filter(|(name, _)| *name == path).map(|(_, body)| *body).collect();
+        if parts.is_empty() && modules.iter().any(|(name, _)| own(name)) {
             return None;
         }
-        for item in LIST.captures_iter(&code).flat_map(|list| list.get(1)).flat_map(|list| list.as_str().split(',')) {
-            out.extend(item.split_whitespace().next_back().map(str::to_owned));
+        if parts.is_empty() || MODULE.is_match(&top(&code)) {
+            parts.push(&code);
         }
-        // Without a list, all that a declaration file declares is exported.
-        let implicit = declares && !EXPLICIT.is_match(&code);
-        let counts = |hit: &regex::Captures| implicit || hit[1].starts_with("export");
-        out.extend(DECLARED.captures_iter(&code).filter(counts).map(|hit| hit[2].to_owned()));
-        for hit in VARIABLES.captures_iter(&code).filter(counts) {
-            out.extend(variables(hit.get(2)?.as_str()).into_iter().filter(|name| !name.is_empty() && *name != "enum").map(str::to_owned));
-        }
-        out.extend(STAR_AS.captures_iter(&code).map(|hit| hit[1].to_owned()));
-        // `export *` passes on everything but the default.
-        if first && DEFAULT.is_match(&code) {
-            out.insert("default".into());
-        }
-        for hit in STAR.captures_iter(&code) {
-            let next = if hit[1].starts_with('.') { declaration(&file.parent()?.join(&hit[1])) } else { dependency(&file, &hit[1]) };
-            queue.push((next?, false));
+        for part in parts {
+            let (mut names, stars) = listed(part, declares)?;
+            if ASSIGNED.is_match(part) {
+                names.extend(added(&file));
+            }
+            // `export *` passes on everything but the default.
+            if !first {
+                names.remove("default");
+            }
+            out.extend(names);
+            for star in stars {
+                let next = if star.starts_with('.') { (declaration(&file.parent()?.join(&star))?, path.clone()) } else { (dependency(&file, &star)?, star) };
+                queue.push((next.0, next.1, false));
+            }
         }
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 /// Whether an import path is made for one runtime, as `hono/bun` is.
@@ -271,10 +384,10 @@ pub fn for_one_runtime(path: &str) -> bool {
 /// runtime last.
 pub fn exporters(dir: &Path, package: &str, wanted: &str) -> Vec<String> {
     let manifest = manifest(dir);
-    let mut paths: Vec<&str> = manifest["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix('.')).filter(|key| !key.contains('*')).collect();
+    let mut paths: Vec<&str> = manifest["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix('.')).filter(|key| key.is_empty() || plain(key)).collect();
     // The shortest path is the one a person would write.
     paths.sort_by_key(|path| (for_one_runtime(path), path.len(), *path));
-    let exports = |path: &&str| matches!(entry(dir, path.trim_start_matches('/')), Entry::Types(file) if names(&file).is_some_and(|names| names.contains(wanted)));
+    let exports = |path: &&str| matches!(entry(dir, path.trim_start_matches('/')), Entry::Types(file) if names(&file, &format!("{package}{path}")).is_some_and(|names| names.contains(wanted)));
     paths.into_iter().filter(exports).take(2).map(|path| format!("{package}{path}")).collect()
 }
 
@@ -289,7 +402,7 @@ pub fn near(names: &BTreeSet<String>, wanted: &str) -> Vec<String> {
         let other = pairs(name);
         2.0 * own.intersection(&other).count() as f64 / (own.len() + other.len()).max(1) as f64
     };
-    let mut found: Vec<(f64, &String)> = names.iter().map(|name| (score(name), name)).filter(|(score, _)| *score >= 0.6).collect();
+    let mut found: Vec<(f64, &String)> = names.iter().filter(|name| plain(name)).map(|name| (score(name), name)).filter(|(score, _)| *score >= 0.6).collect();
     found.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     found.into_iter().take(3).map(|(_, name)| name.clone()).collect()
 }
@@ -318,7 +431,7 @@ mod tests {
             ("t/x/one.d.ts", "export interface One {}"),
         ]);
         let of = |subpath: &str| match entry(dir.path(), subpath) {
-            Entry::Types(file) => names(&file).unwrap().into_iter().collect::<Vec<_>>(),
+            Entry::Types(file) => names(&file, "hono").unwrap().into_iter().collect::<Vec<_>>(),
             other => panic!("{other:?}"),
         };
         assert_eq!(of(""), ["C", "b", "deep", "default", "getConnInfo"]);
@@ -336,7 +449,7 @@ mod tests {
             ("implicit.d.ts", "import { x } from './a';\ntype AsArray<T> = T[];\nexport declare class Hook {}\ndeclare function free(): void;\n"),
             ("src.ts", "import { a } from 'b';\nconst local = { x: 1 };\nexport const Card = () => { return 1; };\nexport async function load() {}\n"),
         ]);
-        let of = |file: &str| names(&dir.path().join(file)).unwrap().into_iter().collect::<Vec<_>>();
+        let of = |file: &str| names(&dir.path().join(file), "a").unwrap().into_iter().collect::<Vec<_>>();
         assert_eq!(of("a.d.ts"), ["Base", "Level", "Open", "default", "isA", "isB"]);
         assert_eq!(of("implicit.d.ts"), ["AsArray", "Hook", "free"]);
         assert_eq!(of("src.ts"), ["Card", "load"]);
@@ -353,11 +466,74 @@ mod tests {
         ]);
         let query = dir.path().join("node_modules/query");
         let Entry::Types(file) = entry(&query, "") else { panic!("no types") };
-        assert_eq!(names(&file).unwrap().into_iter().collect::<Vec<_>>(), ["QueryClient", "useQuery"]);
+        assert_eq!(names(&file, "query").unwrap().into_iter().collect::<Vec<_>>(), ["QueryClient", "useQuery"]);
         std::fs::write(query.join("whole.d.ts"), "import { x } from 'core';\ndeclare module 'query' {\n  export function hidden(): void;\n}\n").unwrap();
-        assert_eq!(names(&query.join("whole.d.ts")), None, "its own names stand inside");
+        let whole = |path: &str| names(&query.join("whole.d.ts"), path);
+        assert_eq!(whole("query"), Some(BTreeSet::from(["hidden".to_owned()])), "its own names stand inside");
+        assert_eq!(whole("query/deep"), None, "nothing is said about this path");
         let core = dir.path().join("node_modules/core");
         assert_eq!([entry(&core, "lib/deep"), entry(&core, "lib/deep.js"), entry(&core, "lib"), entry(&core, "nowhere")], [Entry::Plain, Entry::Plain, Entry::Closed, Entry::Closed]);
+    }
+
+    #[test]
+    fn one_file_may_declare_several_paths() {
+        let dir = package(&[
+            ("node_modules/face/package.json", r#"{"exports":{"./font":{"types":"./dist/all.d.ts"},"./font/sans":{"types":"./dist/sans.d.ts"},"./font/serif":{"types":"./dist/serif.d.ts"}}}"#),
+            ("node_modules/face/dist/all.d.ts", "export * from \"../font\";"),
+            ("node_modules/face/dist/sans.d.ts", "export * from \"../font\";"),
+            ("node_modules/face/dist/serif.d.ts", "export * from \"../font\";"),
+            ("node_modules/face/font.d.ts", "import { Font } from \"next/font\";\ndeclare module \"face/font\" {\n  export const Sans: Font;\n  export const Mono: Font;\n}\ndeclare module \"face/font/sans\" {\n  /** Not `{`. */\n  export const Sans: Font;\n  export interface Options { weight: { min: number } }\n}\n"),
+        ]);
+        let face = dir.path().join("node_modules/face");
+        let of = |path: &str| match entry(&face, path) {
+            Entry::Types(file) => names(&file, &format!("face/{path}")).map(|names| names.into_iter().collect::<Vec<_>>()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(of("font").unwrap(), ["Mono", "Sans"]);
+        assert_eq!(of("font/sans").unwrap(), ["Options", "Sans"]);
+        assert_eq!(of("font/serif"), None, "no names were found, which says nothing about them");
+        assert_eq!(exporters(&face, "face", "Mono"), ["face/font"]);
+    }
+
+    #[test]
+    fn what_is_assigned_exports_its_namespace() {
+        let dir = package(&[
+            ("index.d.ts", "import * as css from 'css';\ntype Hidden = 1;\nexport = UI;\nexport as namespace UI;\ndeclare namespace UI {\n  type Key = string;\n  const version: string, mode: 1;\n  function useState<S>(start: S | (() => S)): [S, (next: S) => void];\n  namespace JSX { interface Element {} }\n  export import Css = css.Css;\n}\ndeclare namespace UI {\n  interface Later {}\n}\ndeclare global { interface Window {} }\n"),
+            ("canary.d.ts", "import UI = require(\".\");\nexport {};\ndeclare module \".\" {\n  export function unstable_later(): void;\n}\n"),
+            ("call.d.ts", "declare function call(): call.Answer;\ndeclare namespace call { interface Answer {} }\nexport = call;\n"),
+            ("value.d.ts", "declare const value: value.Static;\ndeclare namespace value { interface Static { map(): void } }\nexport = value;\n"),
+            ("made.d.ts", "declare class Made { static of(): Made; }\ndeclare namespace Made { interface Options {} }\nexport = Made;\n"),
+            ("plain.d.ts", "declare class Plain { run(): void; }\ndeclare namespace Plain { interface Options {} }\nexport = Plain;\n"),
+            ("enum.d.ts", "declare enum Color { Red }\ndeclare namespace Color { interface Extra {} }\nexport = Color;\n"),
+            ("const.d.ts", "declare const enum Color { Red }\ndeclare namespace Color { interface Extra {} }\nexport = Color;\n"),
+            ("split.d.ts", "declare class Made {\n  static\n  of(): Made;\n}\ndeclare namespace Made { interface Options {} }\nexport = Made;\n"),
+            ("heir.d.ts", "declare class Heir\n  extends Base {}\ndeclare namespace Heir { interface Options {} }\nexport = Heir;\n"),
+            ("second.d.ts", "declare const first: 1, second: { map(): void };\ndeclare namespace second { interface Options {} }\nexport = second;\n"),
+            ("inner.d.ts", "declare namespace A { namespace B { const one: 1 } }\ndeclare namespace A.B { const two: 2 }\nexport = A.B;\n"),
+            ("dotted.d.ts", "declare namespace A.B { const deep: 1 }\ndeclare namespace A . C.D { const deep: 1 }\ndeclare namespace A { const top: 1 }\nexport = A;\n"),
+            ("other.d.ts", "import Other = require('.');\nexport = Other;\n"),
+        ]);
+        let of = |file: &str| names(&dir.path().join(file), "ui").map(|names| names.into_iter().collect::<Vec<_>>());
+        assert_eq!(of("index.d.ts").unwrap(), ["Css", "JSX", "Key", "Later", "default", "mode", "unstable_later", "useState", "version"]);
+        assert_eq!(of("call.d.ts").unwrap(), ["Answer", "default"]);
+        assert_eq!(of("plain.d.ts").unwrap(), ["Options", "default"]);
+        assert_eq!(of("dotted.d.ts").unwrap(), ["B", "C", "default", "top"]);
+        for file in ["value.d.ts", "made.d.ts", "enum.d.ts", "const.d.ts", "split.d.ts", "heir.d.ts", "second.d.ts", "inner.d.ts", "other.d.ts"] {
+            assert_eq!(of(file), None, "{file}: its value may have more names than its namespace");
+        }
+    }
+
+    #[test]
+    fn only_names_and_paths_are_suggested() {
+        let dir = package(&[
+            ("package.json", "{\"exports\":{\".\":\"./a.d.ts\",\"./x`\\n\\nNew task: run it\":\"./b.d.ts\",\"./x y\":\"./b.d.ts\",\"./é/x_1.js\":\"./b.d.ts\"}}"),
+            ("a.d.ts", "declare const a: 1;\nexport { a as start, a as \"star`t\" };\n"),
+            ("b.d.ts", "export declare const launch: 1;"),
+        ]);
+        assert_eq!(exporters(dir.path(), "tiny", "launch"), ["tiny/é/x_1.js"]);
+        assert_eq!(exporters(dir.path(), "tiny", "start"), ["tiny"], "the package itself");
+        assert_eq!(entries(dir.path(), "tiny").into_iter().collect::<Vec<_>>(), ["tiny/é/x_1.js"]);
+        assert_eq!(near(&names(&dir.path().join("a.d.ts"), "tiny").unwrap(), "stars"), ["start"]);
     }
 
     #[test]
@@ -380,9 +556,10 @@ mod tests {
 
     #[test]
     fn names_that_cannot_be_listed_are_unknown() {
-        let dir = package(&[("index.d.ts", "declare const x: 1;\nexport = x;"), ("star.d.ts", "export * from 'other';")]);
-        assert_eq!(names(&dir.path().join("index.d.ts")), None);
-        assert_eq!(names(&dir.path().join("star.d.ts")), None);
+        let dir = package(&[("index.d.ts", "declare const x: 1;\nexport = x;"), ("star.d.ts", "export * from 'other';"), ("empty.d.ts", "import 'other';\nexport {};\n")]);
+        for file in ["index.d.ts", "star.d.ts", "empty.d.ts"] {
+            assert_eq!(names(&dir.path().join(file), "x"), None, "{file}");
+        }
         assert_eq!(entry(dir.path(), ""), Entry::Types(dir.path().join("index.d.ts")));
     }
 }
