@@ -1,5 +1,5 @@
 {
-  "name": "@pzzaworks/byheart",
+  "name": "byheart-cli",
   "version": "0.0.0",
   "description": "Tells code an agent looked up from code it wrote from memory, and checks the memory against installed packages",
   "license": "MIT",

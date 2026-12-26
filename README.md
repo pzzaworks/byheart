@@ -77,7 +77,7 @@ The transcript knows the difference: it holds everything the agent read before i
 With Node.js 20 or newer, on macOS or Linux:
 
 ```bash
-npm install -g @pzzaworks/byheart
+npm install -g byheart-cli
 ```
 
 With Homebrew:
@@ -92,7 +92,7 @@ Or with Rust 1.90 or newer:
 cargo install byheart
 ```
 
-To try it once, `npx @pzzaworks/byheart init` is enough.
+To try it once, `npx byheart-cli init` is enough.
 
 The crate is on [crates.io](https://crates.io/crates/byheart).
 
