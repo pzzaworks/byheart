@@ -276,18 +276,18 @@ For an agent without a readable log, have it run `byheart hook --agent <name>` a
 
 ## Results
 
-Ten small jobs with a package that no model has seen: a public one, renamed throughout its code, types and files, so that it is as new to the model as an internal library of yours. Every program ran against a real Redis:
+Ten small jobs with a package that no model has seen: a public one, renamed throughout its code, types and files, so that it is as new to the model as an internal library of yours. Opus did each job three times, the others once. Every program ran against a real Redis:
 
 | | Without | With |
 | --- | --- | --- |
-| Steps, Opus 5.6 | 10.1 | 3.9 |
+| Steps, Opus 5.6 | 10.7 | 4.0 |
 | Steps, Qwen4 Max, five jobs | 16.4 | 4.2 |
 | Steps, DeepSeek V4.1 Flash | 24.2 | 19.2 |
-| Programs that work, Opus 5.6 | 10 of 10 | 10 of 10 |
+| Programs that work, Opus 5.6 | 30 of 30 | 30 of 30 |
 | Programs that work, Qwen4 Max, five jobs | 5 of 5 | 5 of 5 |
 | Programs that work, DeepSeek V4.1 Flash | 10 of 10 | 10 of 10 |
 
-With Opus, a job took 27 seconds instead of 48 and cost $0.29 instead of $0.63.
+With Opus, a job took 27 seconds instead of 50 and cost $0.29 instead of $0.67.
 
 A larger job with the same package, a mailer with everything in it, went to Claude Code with Opus 5.6. Six sessions without Byheart and six with the hooks of `byheart init`:
 
