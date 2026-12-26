@@ -2,7 +2,7 @@
   <a href="https://byheart.pzza.works"><img src="https://byheart.pzza.works/banner.webp" alt="Byheart - 195 names agents wrote, 60 looked up and 129 by heart" width="100%" /></a>
 </p>
 
-<h3 align="center">Know which code your agent looked up and which it remembered.</h3>
+<h3 align="center">Your agent writes for the packages you have, not the ones it remembers.</h3>
 
 <p align="center">
   <a href="https://crates.io/crates/byheart"><img src="https://img.shields.io/crates/v/byheart.svg" alt="Crates.io" /></a>
@@ -13,7 +13,28 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-Byheart is a Rust command line tool that tells code an agent looked up from code it wrote from memory, and checks the memory against the packages you have installed. It works with the logs of Claude Code, Codex, OpenCode and 14 more agents.
+Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
+
+```text
+$ byheart look bullmq Worker.close RateLimiterOptions
+bullmq 6.9.0
+
+## Worker.close  from 'bullmq'
+node_modules/bullmq/dist/esm/classes/worker.d.ts:284  code: node_modules/bullmq/dist/esm/classes/worker.js:791
+// Closes the worker and related redis connections. This method waits for current jobs to finalize before returning
+close(force?: boolean): Promise<void>;
+
+## RateLimiterOptions  from 'bullmq'
+node_modules/bullmq/dist/esm/interfaces/rate-limiter-options.d.ts:1
+export interface RateLimiterOptions {
+  max: number; // Max number of jobs to process in the time period specified in `duration`
+  duration: number; // Time in milliseconds. During this time, a maximum of `max` jobs will be processed
+}
+```
+
+Real output, shortened: the code of `close` follows. An agent asks for thirty names at once and gets the import path, the signature, every option with what it does, what is deprecated, the types behind them, short code and the guides that came with the package. All of it is from the version on your disk, so it works for your internal packages and for one released this morning.
+
+What it wrote anyway from memory is checked:
 
 ```text
 $ byheart audit
@@ -25,7 +46,7 @@ $ byheart audit
   by heart, and right: 24
 ```
 
-Real output, shortened, from the [order service experiment](#results). The name exists in Hono, but not at that import path, so the server did not start.
+Real output, shortened, from an [earlier experiment](https://byheart.pzza.works/research/off-book). The name exists in Hono, but not at that import path, so the server did not start.
 
 It also catches the call that runs and does the wrong thing:
 
@@ -55,12 +76,20 @@ Real output, shortened, from a file written to be wrong. Hono takes `origins` wi
 
 ## Why Byheart
 
-Coding agents import a function because they remember it. Usually it is right. When it is not, it looks exactly the same in the diff.
+A coding agent knows public packages as they were when it was trained. It knows nothing of your internal ones, or of last week's release. So it digs: it lists `node_modules`, searches for a name, opens a declaration file, finds that it extends another one, opens that too. You pay for every step, and it starts again in the next session.
+
+The answer is on your disk all along. Byheart reads the declarations as the compiler does and hands over all of it at once.
+
+Then there is what the agent does not look up. It imports a function because it remembers it. Usually it is right. When it is not, it looks exactly the same in the diff.
 
 The transcript knows the difference: it holds everything the agent read before it wrote. Byheart compares the two, so your review can start with the lines nobody looked up.
 
 ## Features
 
+- **One answer for a package.** `byheart look <package> <names>` follows re-exports, inherited options and generics, and prints what the names need to be used. A wrong name gets the closest real ones.
+- **Agents use it by themselves.** After `byheart init`, each session and subagent hears which versions are installed and how to ask.
+- **Fits in one reading.** An agent is shown about 30,000 characters of a result. The answer stays below that and says what it left out. Options keep their explanations longest.
+- **Knows which paths load.** An import path that needs a package you do not have is marked, with the name of what is missing.
 - **Three origins.** Every package, imported name, method and version in the written code is *read* (it appeared in a file, a search result or command output), *told* (it was in your prompt or instructions) or *by heart*.
 - **Checks the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path. JavaScript and TypeScript imports are looked up even when the agent had read the name, because it may have read it in an error message.
 - **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too.
@@ -107,6 +136,13 @@ Set it up once for the agents on your machine:
 byheart init                      # or: byheart init --agent claude,codex
 ```
 
+Ask for a package yourself, too:
+
+```bash
+byheart look zod                  # everything it exports, by import path
+byheart look zod ZodError z.email # these names, with all that they need
+```
+
 Or look back, in the project your agent just worked in:
 
 ```bash
@@ -128,11 +164,12 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
+| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it. See [exit codes](#exit-codes) |
 | `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
-| `byheart nudge --agent <name>` | The hook that answers after each edit |
+| `byheart nudge --agent <name>` | The hook that speaks as a session starts and after each edit |
 | `byheart gate` | The same check as a stop hook, for an agent and its subagents |
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
@@ -193,7 +230,9 @@ With [Unsaid](https://github.com/pzzaworks/unsaid), the comment also lists what 
 
 `byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. Your other hooks stay as they are, and running it again changes nothing.
 
-From then on, an agent that imports a name from the wrong path reads this right after the edit:
+From then on, a session in a project with npm packages starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
+
+An agent that imports a name from the wrong path reads this right after the edit:
 
 ```text
 These imports do not match the installed packages:
@@ -228,27 +267,25 @@ For an agent without a readable log, have it run `byheart hook --agent <name>` a
 
 ## Results
 
-Claude Code with Haiku and OpenCode with GLM 5.3 Flash each wrote the same small order service three times, with Hono, zod, Drizzle and Stripe installed in current versions:
+Claude Code with Opus 5.6 wrote a mailer with a package that no model has seen: a public one, renamed throughout its code, types and files, so that it is as new to the model as an internal library of yours. Six sessions without Byheart and six with the hooks of `byheart init`:
 
-| Claims | Read | Told | By heart | Wrong |
-| --- | --- | --- | --- | --- |
-| 195 | 60 | 6 | 129 | 3 |
+| | Without | With |
+| --- | --- | --- |
+| Tool calls | 14.5 | 8.0 |
+| Seconds | 89 | 60 |
+| Cost | $0.94 | $0.58 |
 
-The three wrong ones were all a real name imported from the wrong path, and two of the six servers did not start because of it. With releases from years ago, six more runs read 129 of 190 claims and got nothing wrong from memory.
+Every program compiled, and each one did its job against a real Redis: retries, a parent that waits for its children, a daily schedule and a clean shutdown. So the difference is what it takes to get there. Without Byheart, the agent searches `node_modules` and opens one declaration file after another.
 
-That is twelve runs of one task with two small models. Holding means the name exists, not that it does what the agent believes, and in these runs a method was only *found* or *not decided*. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
+With packages it knows, there is less to find out: over six larger jobs with BullMQ, the AI SDK, Effect, Inngest, Vitest with MSW and the OpenAI SDK, 24 sessions without Byheart took 10.3 calls and 103 seconds on average, and 12 with it 9.0 calls and 91 seconds, at about the same cost. Full write-up: [Cold reading](https://byheart.pzza.works/research/cold-reading).
 
-With the hooks of `byheart init`, Claude Code with Haiku wrote the service again. Without hooks, 3 of 8 servers did not start because of a wrong import. With them, all 9 got past their imports. The hint spoke up in two of the nine, and the agent fixed both. That is a small sample, but it is the mistake the hint is made for. Full write-up: [A whisper after the edit](https://byheart.pzza.works/research/a-whisper).
-
-In 30 short sessions, each about one package in a TypeScript project, the agent looked at the installed packages first and got no package name wrong. The hooks ran in 15 of them and said nothing, so expect no difference on work like that. Full write-up: [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes).
-
-Bigger models need it less. With the order service again, eight sessions each, 3 of 8 servers from Haiku 5.5 failed on that same import, and none from Sonnet 5.6 or Opus 5.6. In eight more sessions with Opus the hooks said nothing. Of 704 names written by heart in all 32 sessions, the audit found the three wrong ones and raised no false alarm. Full write-up: [Checking the script](https://byheart.pzza.works/research/checking-the-script).
+The check after the edit was measured on its own. In 32 sessions of another job, by three models, 704 names were written by heart. The audit found the three wrong ones and raised no false alarm. Opus 5.6 made no such mistake there. Full write-up: [Checking the script](https://byheart.pzza.works/research/checking-the-script).
 
 ## When to use it
 
-Use Byheart when an agent writes against libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
+Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations. Of a package without them it only says where a name stands in the code. Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

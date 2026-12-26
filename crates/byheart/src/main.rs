@@ -4,12 +4,17 @@ mod calls;
 mod claim;
 mod comments;
 mod dated;
+mod declare;
 mod exports;
 mod gate;
+mod guides;
+mod library;
 mod links;
+mod look;
 mod origin;
 mod own;
 mod report;
+mod show;
 mod typed;
 mod verify;
 
@@ -32,7 +37,7 @@ use typed::typed;
 use verify::{Installed, Verdict};
 
 #[derive(Parser)]
-#[command(version, about = "Tells code an agent looked up from code it wrote from memory")]
+#[command(version, about = "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them")]
 struct Cli {
     /// The repository to look at: this folder by default, and for `gate` the one the session began in.
     #[arg(long, global = true)]
@@ -85,6 +90,14 @@ enum Command {
         #[command(flatten)]
         which: Which,
     },
+    /// Show what an installed npm package declares, in one answer.
+    #[command(after_help = "Exit code: 0 when a name was found or none was asked, 1 when none was found, 2 when the package cannot be read.")]
+    Look {
+        /// A package, or an import path such as `msw/node`.
+        package: String,
+        /// Exports, their members as in `Queue.add`, options, and types. Without any, the exports are listed.
+        names: Vec<String>,
+    },
     /// Set byheart up for the agents on this machine, through their own hooks.
     Init {
         /// Only these agents, for example `claude,codex`.
@@ -94,7 +107,7 @@ enum Command {
         #[arg(long)]
         remove: bool,
     },
-    /// A hook after each tool call: names an import that is not there, and where it is.
+    /// A hook: after each tool call it names an import that is not there, and where it is. As a session starts it tells about `look`.
     Nudge {
         #[arg(long)]
         agent: String,
@@ -119,10 +132,14 @@ fn main() -> anyhow::Result<ExitCode> {
     agent_sessions::allow_closed_pipe();
     let cli = Cli::parse();
     // A build that asks must not take a failure for a finding.
-    let checks = matches!(cli.command, Command::Check { .. });
+    let (checks, looks) = (matches!(cli.command, Command::Check { .. }), matches!(cli.command, Command::Look { .. }));
     match run(cli) {
         Err(error) if checks => {
             eprintln!("the check failed: {error:#}");
+            Ok(ExitCode::from(2))
+        }
+        Err(error) if looks => {
+            eprintln!("{error:#}");
             Ok(ExitCode::from(2))
         }
         done => done,
@@ -175,6 +192,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(check(&repo, which.session.as_deref(), &which.reports(&repo)));
         }
         Command::Blame { file } => blame(&repo, &file)?,
+        Command::Look { package, names } => return look::look(&repo, &package, &names),
         Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload)?,
         Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),
     }
@@ -429,7 +447,8 @@ fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
 
 /// What to run in an agent, and when.
 fn wishes(host: &Host) -> Vec<(Moment, String)> {
-    let mut out = vec![(Moment::After, format!("nudge --agent {}", host.id))];
+    let run = format!("nudge --agent {}", host.id);
+    let mut out: Vec<(Moment, String)> = [Moment::Start, Moment::Helper, Moment::After].map(|moment| (moment, run.clone())).into();
     if host.recorded {
         out.extend([Moment::Prompt, Moment::Failed].map(|moment| (moment, format!("hook --agent {}", host.id))));
     }
@@ -443,10 +462,23 @@ fn wishes(host: &Host) -> Vec<(Moment, String)> {
     out
 }
 
+/// What a hook is told as a session or a subagent starts.
+fn at_start(agent: &str, payload: &str) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let event = payload["hook_event_name"].as_str().unwrap_or_default().to_lowercase();
+    // One agent does not name its events; only a start comes without a tool.
+    let starts = matches!(event.as_str(), "sessionstart" | "subagentstart") || (event.is_empty() && agent == "copilot" && payload["toolName"].is_null());
+    let folder = starts.then(|| payload["cwd"].as_str().or_else(|| payload["workspace_roots"][0].as_str()).unwrap_or("."))?;
+    look::announcement(&Path::new(folder).canonicalize().ok()?).map(|text| agent_sessions::reply::reply(agent, &payload, &text))
+}
+
 /// Looks at what a tool call has just written. It speaks only of imports that
 /// the installed package surely does not export: a package may still be about
 /// to be installed, but a name that is not in it will not appear.
 fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
+    if let Some(text) = at_start(agent, payload) {
+        return Ok(Some(text));
+    }
     if setup::host_of(agent).is_some_and(|host| host.recorded) {
         hook::capture(agent, payload, &hook::root())?;
     }

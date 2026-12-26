@@ -101,11 +101,16 @@ fn package(file: &str) -> Option<String> {
 /// `{@link ChangeEvent}` in a doc comment.
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{@link\w*\s+([^\s|}]+)[^}]*\}").expect("a valid pattern"));
 
-/// The first paragraph of a package's advice, on one line.
-fn note(text: &str) -> Option<String> {
-    const MOST: usize = 160;
+/// The first paragraph of a doc comment, on one line.
+pub fn paragraph(text: &str) -> String {
     let text = LINK.replace_all(text.split("\n\n").next().unwrap_or_default(), "$1");
-    let line = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// The first paragraph of a package's advice, on one line.
+pub fn note(text: &str) -> Option<String> {
+    const MOST: usize = 160;
+    let line = paragraph(text);
     let short = if line.chars().count() > MOST { line.chars().take(MOST).collect::<String>() + "..." } else { line };
     (!short.is_empty()).then_some(short)
 }

@@ -43,7 +43,7 @@ pub enum Entry {
     Unknown,
 }
 
-fn declaration(path: &Path) -> Option<PathBuf> {
+pub fn declaration(path: &Path) -> Option<PathBuf> {
     let text = path.to_string_lossy();
     // A package of the same project may point at its sources.
     if [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts"].iter().any(|end| text.ends_with(end)) {
@@ -55,17 +55,22 @@ fn declaration(path: &Path) -> Option<PathBuf> {
     swapped.chain(added).map(PathBuf::from).find(|file| file.is_file())
 }
 
-/// The file a conditional export leads to, types first.
-fn target(value: &Value) -> Option<&str> {
+/// The file a conditional export leads to, under the first of these conditions.
+fn led<'a>(value: &'a Value, conditions: &[&str]) -> Option<&'a str> {
     match value {
         Value::String(path) => Some(path),
-        Value::Object(map) => ["types", "import", "node", "default", "require"].iter().find_map(|key| target(map.get(*key)?)),
-        Value::Array(list) => list.iter().find_map(target),
+        Value::Object(map) => conditions.iter().find_map(|key| led(map.get(*key)?, conditions)),
+        Value::Array(list) => list.iter().find_map(|value| led(value, conditions)),
         _ => None,
     }
 }
 
-fn manifest(dir: &Path) -> Value {
+/// The file a conditional export leads to, types first.
+pub fn target(value: &Value) -> Option<&str> {
+    led(value, &["types", "import", "node", "default", "require"])
+}
+
+pub fn manifest(dir: &Path) -> Value {
     std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
@@ -157,6 +162,19 @@ pub fn entries(dir: &Path, package: &str) -> BTreeSet<String> {
     manifest(dir)["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix("./")).filter(|key| plain(key)).map(|key| format!("{package}/{key}")).collect()
 }
 
+/// The packages that the code at this path imports and leaves to the project to
+/// install: its peers that are marked as optional. The types may name more of
+/// them, but a program runs without those.
+pub fn left_out(dir: &Path, subpath: &str) -> Vec<String> {
+    let manifest = manifest(dir);
+    let key = if subpath.is_empty() { ".".to_owned() } else { format!("./{subpath}") };
+    let Some(path) = led(&manifest["exports"][&key], &["node", "import", "default"]) else { return Vec::new() };
+    let code = std::fs::read_to_string(dir.join(path.trim_start_matches("./"))).unwrap_or_default();
+    let imports = |name: &&String| regex(&format!(r#"(?m)^\s*(?:import|export|\}})(?:[^;"'\n]*\bfrom)?\s*["']{}["']"#, regex::escape(name))).is_match(&code);
+    let peers = manifest["peerDependenciesMeta"].as_object().into_iter().flatten().filter(|(_, about)| about["optional"] == true).map(|(name, _)| name);
+    peers.filter(|name| plain(name)).filter(imports).cloned().collect()
+}
+
 /// A declaration file without what stands inside braces, except the lists of
 /// `export { a, b }`: names in a namespace are not exports of the file.
 fn top(code: &str) -> String {
@@ -239,7 +257,7 @@ fn variables(list: &str) -> Vec<&str> {
 }
 
 /// The declarations behind `export * from "other"`, seen from a file.
-fn dependency(file: &Path, specifier: &str) -> Option<PathBuf> {
+pub fn dependency(file: &Path, specifier: &str) -> Option<PathBuf> {
     let name = package(specifier)?;
     let sub = specifier[name.len()..].trim_start_matches('/');
     // pnpm links packages, and their own dependencies lie beside the real one.

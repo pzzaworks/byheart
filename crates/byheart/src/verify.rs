@@ -12,7 +12,7 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::{Class, Language, claims, language, package};
-use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, near, names, plain};
+use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, left_out, names, near, plain};
 use crate::origin::{Traced, declared, holds};
 use crate::own::above;
 
@@ -45,6 +45,21 @@ impl Installed {
 
     /// The verdict on one claim, seen from the file that makes it.
     pub fn check(&mut self, item: &Traced) -> Verdict {
+        let verdict = self.find(item);
+        let path = match item.claim.class {
+            Class::Symbol => item.claim.of.as_deref(),
+            Class::Entry => Some(item.claim.text.as_str()),
+            _ => None,
+        };
+        // A path that exists fails all the same when it needs what is not here.
+        let Some(path) = path.filter(|_| matches!(verdict, Verdict::Holds(_)) && language(&item.file) == Some(Language::Script)) else { return verdict };
+        match self.absent(path, &item.file).first().filter(|_| self.runs(path, &item.file)) {
+            Some(other) => Verdict::Missing(format!("needs {other}, which is not installed")),
+            None => verdict,
+        }
+    }
+
+    fn find(&mut self, item: &Traced) -> Verdict {
         let claim = &item.claim;
         let Some(language) = language(&item.file) else { return Verdict::Open };
         match claim.class {
@@ -127,6 +142,10 @@ impl Installed {
             return (!close.is_empty()).then(|| format!("{name} has {}", quoted(close)));
         }
         let own = exporters(&dir, name, &item.claim.text);
+        // The path is right, so there is no other one to name.
+        if own.iter().any(|path| path == of) {
+            return None;
+        }
         let everywhere = |paths: &[String]| paths.iter().filter(|path| !for_one_runtime(path)).cloned().collect::<Vec<_>>();
         let mut found = everywhere(&own);
         if found.is_empty() {
@@ -138,11 +157,31 @@ impl Installed {
             found.truncate(2);
         }
         if !found.is_empty() {
-            return Some(format!("It is exported by {}", quoted(found)));
+            let needs = quoted(self.absent(&found[0], &item.file));
+            let needs = if needs.is_empty() { needs } else { format!(", which needs {needs}, and that is not installed") };
+            return Some(format!("It is exported by {}{needs}", quoted(found)));
         }
         let Entry::Types(file) = entry(&dir, of[name.len()..].trim_start_matches('/')) else { return None };
         let close = near(&names(&file, of)?, &item.claim.text);
         (!close.is_empty()).then(|| format!("{of} has {}", quoted(close)))
+    }
+
+    /// Whether the file loads this path when it runs, not only its types.
+    fn runs(&self, path: &str, file: &str) -> bool {
+        let code = std::fs::read_to_string(self.repo.join(file)).unwrap_or_default();
+        let imports = Regex::new(&format!(r#"(?m)^\s*(import|export)\b([^;"']*)["']{}["']"#, regex::escape(path))).expect("a valid pattern");
+        let typed = |names: &str| names.starts_with("type ") || names.strip_prefix('{').is_some_and(|names| names.split(['}', ',']).map(str::trim).filter(|name| !name.is_empty() && *name != "from").all(|name| name.starts_with("type ")));
+        imports.captures_iter(&code).any(|hit| !typed(hit[2].trim_start()))
+    }
+
+    /// What an import path needs besides its own package and does not find here.
+    fn absent(&self, path: &str, file: &str) -> Vec<String> {
+        let name = package(path).unwrap_or(path);
+        let Some(Some(dir)) = self.package(Language::Script, name, file) else { return Vec::new() };
+        // The package looks for it from its own folder, which pnpm keeps elsewhere.
+        let home = dir.canonicalize().unwrap_or_default();
+        let beside = |other: &str| home.ancestors().any(|above| above.join("node_modules").join(other).is_dir());
+        left_out(&dir, path[name.len()..].trim_start_matches('/')).into_iter().filter(|other| !beside(other) && matches!(self.package(Language::Script, other, file), Some(None))).collect()
     }
 
     /// The installed packages from the same family as `name`: `@hono/...` for `hono`.
@@ -553,6 +592,34 @@ mod tests {
         assert_eq!(hint(), "It is exported by `hono/bun`", "the adapter has it for one runtime too");
         write("@hono/node-server/package.json", r#"{"exports":{"./conninfo":{"types":"./conninfo.d.ts"}}}"#);
         assert_eq!(hint(), "It is exported by `@hono/node-server/conninfo`");
+    }
+
+    #[test]
+    fn a_hint_says_what_else_the_path_needs() {
+        let repo = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = repo.path().join("node_modules").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("mock/package.json", r#"{"exports":{".":{"types":"./index.d.ts","default":"./index.js"},"./graph":{"types":"./graph.d.ts","default":"./graph.js"}},"peerDependencies":{"graphs":">=1","tools":">=1"},"peerDependenciesMeta":{"graphs":{"optional":true},"tools":{"optional":true}}}"#);
+        write("mock/index.d.ts", "export declare const http: string;");
+        write("mock/index.js", "/**\n * import { a } from \"tools\";\n */\nexport const http = '';");
+        write("mock/graph.d.ts", "import { Node } from \"graphs\";\nimport { Tool } from \"tools\";\nexport declare const graph: Node;");
+        write("mock/graph.js", "import { parse } from \"graphs\";\nexport const graph = parse();");
+        let hint = || Installed::new(repo.path()).hint(&item(Class::Symbol, "graph", Some("mock"), "a.ts")).unwrap();
+        assert_eq!(hint(), "It is exported by `mock/graph`, which needs `graphs`, and that is not installed", "only the types ask for the tools");
+        let check = |code: &str| {
+            std::fs::write(repo.path().join("a.ts"), code).unwrap();
+            Installed::new(repo.path()).check(&item(Class::Symbol, "graph", Some("mock/graph"), "a.ts"))
+        };
+        assert_eq!(check("import { type graph } from 'mock/graph';\n"), Verdict::Holds("mock/graph".into()));
+        assert_eq!(Installed::new(repo.path()).hint(&item(Class::Symbol, "graph", Some("mock/graph"), "a.ts")), None, "the path is right");
+        assert_eq!(check("import { graph } from 'mock/graph';\n"), Verdict::Missing("needs graphs, which is not installed".into()));
+        assert_eq!(check("import type { graph } from 'mock/graph';\n"), Verdict::Holds("mock/graph".into()), "types load nothing");
+        write("graphs/package.json", "{}");
+        assert_eq!(hint(), "It is exported by `mock/graph`");
+        assert_eq!(check("import { graph } from 'mock/graph';\n"), Verdict::Holds("mock/graph".into()));
     }
 
     #[test]

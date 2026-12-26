@@ -88,7 +88,11 @@ static STOPPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^error TS\d+
 /// Where `--explainFiles` says why it has read a file.
 static IMPORTED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^\s+Imported via ["'`]([^"'`]+)["'`] from file '(.+?)'(?: with | to |\s*$)"#).expect("a valid pattern"));
 static NO_EXPORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"has no exported member (?:named )?'([^']+)'").expect("a valid pattern"));
-static OF_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"in type '(?:typeof )?([A-Za-z_$][\w$]*)").expect("a valid pattern"));
+static OF_TYPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"in type '(.+?)'(?:\.|$)").expect("a valid pattern"));
+/// A package's type, declared again to add to it.
+static AGAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^All declarations of '([A-Za-z_$][\w$]*)' must have identical type parameters").expect("a valid pattern"));
+/// A name in a type, or a text in it, which is no name.
+static NAMES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#""[^"]*"|[A-Za-z_$][\w$]*"#).expect("a valid pattern"));
 
 /// What each error is about. Plain JavaScript has no types of its own, so
 /// only errors that hold without them count there.
@@ -101,6 +105,8 @@ fn about(code: u32, typed: bool) -> Option<Subject> {
         // An option that the type does not have. A missing member is left out:
         // a plugin or a test setup may add it from a file that is not read here.
         2353 | 2561 => Some(Subject::Type),
+        // A package's type that the file adds to, in the shape it once had.
+        2428 if typed => Some(Subject::Again),
         // The module has no such export, with a similar name or a default beside it.
         2305 | 2614 | 2724 => Some(Subject::Import),
         _ => None,
@@ -110,7 +116,16 @@ fn about(code: u32, typed: bool) -> Option<Subject> {
 enum Subject {
     Callee,
     Type,
+    Again,
     Import,
+}
+
+/// The names in a type, from the outside in: `Deep<Options>` is about the
+/// options of a package as much as `Options` is. TypeScript's own wrappers
+/// belong to nobody.
+fn named(kind: &str) -> Vec<&str> {
+    let wrapper = |name: &str| matches!(name, "Partial" | "Required" | "Readonly" | "Pick" | "Omit" | "Record" | "Exclude" | "Extract" | "NonNullable" | "NoInfer" | "Awaited" | "Parameters" | "ReturnType" | "InstanceType" | "Promise" | "Array" | "ReadonlyArray" | "Map" | "Set");
+    NAMES.find_iter(kind).map(|hit| hit.as_str()).filter(|name| name.starts_with(char::is_uppercase) && !wrapper(name)).collect()
 }
 
 /// The name before the parenthesis that holds `at`, or the name at `at`.
@@ -358,9 +373,15 @@ fn read(said: &str, repo: &Path, root: &Path, own: &dyn Fn(&str) -> bool, instal
         }
         let Some(subject) = about(number, typed) else { continue };
         let Ok(code) = std::fs::read_to_string(&path) else { continue };
-        let name = match subject {
-            Subject::Callee => offset(&code, line, column).and_then(|at| callee(&code, at)).map(str::to_owned),
-            Subject::Type => OF_TYPE.captures(&hit[5]).map(|hit| hit[1].to_owned()),
+        let names: Vec<&str> = match subject {
+            Subject::Callee => offset(&code, line, column).and_then(|at| callee(&code, at)).into_iter().collect(),
+            Subject::Type => OF_TYPE.captures(&hit[5]).and_then(|hit| hit.get(1)).map(|kind| named(kind.as_str())).unwrap_or_default(),
+            // Adding to a type declares its name, so it looks like the project's own.
+            Subject::Again => {
+                let name = AGAIN.captures(&hit[5]).map(|hit| hit[1].to_owned()).filter(|name| code.contains("declare module") && installed.has(name, &file, &code));
+                out.misfits.extend(name.map(|name| Misfit { file, line, name, why: hit[5].trim_end_matches('.').to_owned(), subagent: None }));
+                continue;
+            }
             Subject::Import => {
                 let missing = NO_EXPORT.captures(&hit[5]).map(|hit| hit[1].to_owned());
                 let claim = placed(&file, &code).into_iter().find(|(claim, at)| *at == line && claim.class == Class::Symbol && Some(&claim.text) == missing.as_ref());
@@ -368,9 +389,13 @@ fn read(said: &str, repo: &Path, root: &Path, own: &dyn Fn(&str) -> bool, instal
                 continue;
             }
         };
-        let Some(name) = name.filter(|name| !own(name) && !browser(name)) else { continue };
-        let imported = claims(&file, &code).into_iter().any(|claim| claim.class == Class::Symbol && claim.text == name);
-        if imported || installed.has(&name, &file, &code) {
+        // A type that the project had a part in is the project's own affair.
+        if names.iter().any(|name| own(name) || browser(name)) {
+            continue;
+        }
+        let known = claims(&file, &code);
+        let mut imported = |name: &str| known.iter().any(|claim| claim.class == Class::Symbol && claim.text == name) || installed.has(name, &file, &code);
+        if let Some(name) = names.into_iter().find(|name| imported(name)).map(str::to_owned) {
             out.misfits.push(Misfit { file, line, name, why: hit[5].trim_end_matches('.').to_owned(), subagent: None });
         }
     }
@@ -404,6 +429,31 @@ mod tests {
     }
 
     #[test]
+    fn adding_to_a_type_of_a_package_needs_its_shape() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("node_modules/tiny")).unwrap();
+        std::fs::write(root.join("node_modules/tiny/index.d.ts"), "export interface Matchers<T, R> { is(a: T): R }\n").unwrap();
+        std::fs::write(root.join("a.ts"), "import 'tiny';\ndeclare module 'tiny' {\n  interface Matchers<T> { mine(): T }\n}\n").unwrap();
+        std::fs::write(root.join("b.ts"), "import 'tiny';\ninterface Matchers<T> { a: T }\ninterface Matchers { b: 1 }\n").unwrap();
+        let mut answer = Answer::default();
+        let said = "a.ts(3,13): error TS2428: All declarations of 'Matchers' must have identical type parameters.\nb.ts(2,11): error TS2428: All declarations of 'Matchers' must have identical type parameters.\n";
+        read(said, &root, &root, &|name| name == "Matchers", &mut Installed::new(&root), &mut answer);
+        assert_eq!(answer.misfits.iter().map(|misfit| (misfit.file.as_str(), misfit.line, misfit.name.as_str())).collect::<Vec<_>>(), [("a.ts", 3, "Matchers")]);
+    }
+
+    #[test]
+    fn a_wrapped_type_still_belongs_to_its_package() {
+        let of = |said: &str| OF_TYPE.captures(said).map(|hit| named(hit.get(1).unwrap().as_str()).join(" ")).unwrap_or_default();
+        assert_eq!(of("'prot' does not exist in type 'Options'."), "Options");
+        assert_eq!(of("'prot' does not exist in type 'Options'. Did you mean to write 'port'?"), "Options");
+        assert_eq!(of("'prot' does not exist in type 'PartialDeep<Options, { arrays: false; }>'."), "PartialDeep Options");
+        assert_eq!(of("'prot' does not exist in type 'Partial<Pick<Options, \"A\" | \"b\">>'"), "Options");
+        assert_eq!(of("'prot' does not exist in type '{ port: number; }'."), "");
+        assert_eq!(of("'prot' does not exist in type 'typeof Server'."), "Server");
+    }
+
+    #[test]
     fn columns_are_counted_as_the_compiler_does() {
         assert_eq!(offset("a\n'😀' x", 2, 6), Some("a\n'😀' ".len()));
     }
@@ -414,10 +464,10 @@ mod tests {
         let root = repo.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("node_modules/tiny")).unwrap();
         std::fs::write(root.join("node_modules/tiny/index.d.ts"), "export declare function start(a: Options): void;\nexport interface Options { port: number }\n").unwrap();
-        std::fs::write(root.join("a.mjs"), "import { start, strat, stop } from 'tiny';\nstart({ prot: 1 });\nstart(1, 2);\nmine(1, 2);\n").unwrap();
+        std::fs::write(root.join("a.mjs"), "import { start, strat, stop } from 'tiny';\nstart({ prot: 1 });\nstart(1, 2);\nmine(1, 2);\nopen({ prot: 1 });\nopen({ prot: 1 });\n").unwrap();
         let mut answer = Answer::default();
-        let said = "a.mjs(1,10): error TS2724: '\"tiny\"' has no exported member named 'strat'. Did you mean 'start'?\na.mjs(1,17): error TS2305: Module '\"tiny\"' has no exported member 'stop'.\na.mjs(2,9): error TS2353: Object literal may only specify known properties, and 'prot' does not exist in type 'Options'.\na.mjs(3,10): error TS2554: Expected 1 arguments, but got 2.\na.mjs(4,9): error TS2554: Expected 1 arguments, but got 2.\na.mjs(3,7): error TS2345: Argument of type 'number' is not assignable.\n";
-        read(said, &root, &root, &|name| name == "mine", &mut Installed::new(&root), &mut answer);
+        let said = "a.mjs(1,10): error TS2724: '\"tiny\"' has no exported member named 'strat'. Did you mean 'start'?\na.mjs(1,17): error TS2305: Module '\"tiny\"' has no exported member 'stop'.\na.mjs(2,9): error TS2353: Object literal may only specify known properties, and 'prot' does not exist in type 'Options'.\na.mjs(3,10): error TS2554: Expected 1 arguments, but got 2.\na.mjs(4,9): error TS2554: Expected 1 arguments, but got 2.\na.mjs(3,7): error TS2345: Argument of type 'number' is not assignable.\na.mjs(5,8): error TS2353: Object literal may only specify known properties, and 'prot' does not exist in type 'Deep<Options, { arrays: false; }>'.\na.mjs(6,8): error TS2353: Object literal may only specify known properties, and 'prot' does not exist in type 'Deep<Options & Mine>'.\n";
+        read(said, &root, &root, &|name| name == "mine" || name == "Mine", &mut Installed::new(&root), &mut answer);
         answer.accepted.insert(("a.mjs".into(), "start".into(), "tiny".into()));
         let settled = |name: &str, file: &str, ours: Verdict| {
             let traced = Traced { claim: Claim::of(Class::Symbol, name, "tiny"), file: file.into(), also: Vec::new(), origin: Origin::Heart, ran: false };
@@ -430,7 +480,7 @@ mod tests {
         assert_eq!(settled("start", "b.mjs", missing()), missing(), "and has not seen that file");
         let closed = || Verdict::Missing("tiny has no entry point tiny/x".into());
         assert_eq!(settled("start", "a.mjs", closed()), closed());
-        assert_eq!(answer.misfits.iter().map(|misfit| (misfit.line, misfit.name.as_str())).collect::<Vec<_>>(), [(2, "Options"), (3, "start")]);
+        assert_eq!(answer.misfits.iter().map(|misfit| (misfit.line, misfit.name.as_str())).collect::<Vec<_>>(), [(2, "Options"), (3, "start"), (5, "Options")]);
         assert!(wrote("start(1, 2);", &root, "a.mjs", 3) && !wrote("start(1, 2);", &root, "a.mjs", 2));
     }
 }

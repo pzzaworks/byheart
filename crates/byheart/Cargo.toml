@@ -1,7 +1,7 @@
 [package]
 name = "byheart"
-version = "0.4.1"
-description = "Tells code an agent looked up from code it wrote from memory, and checks the memory against installed packages"
+version = "0.4.2"
+description = "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them"
 repository = "https://github.com/pzzaworks/byheart"
 homepage = "https://byheart.pzza.works"
 documentation = "https://byheart.pzza.works/guide"
