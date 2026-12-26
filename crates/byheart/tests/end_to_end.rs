@@ -112,3 +112,50 @@ fn a_call_the_package_does_not_take_is_sent_back() {
     let reason = answer["reason"].as_str().unwrap();
     assert!(reason.contains("Options in a.mjs:2") && reason.contains("'prot'") && !reason.contains("'pot'"), "{reason}");
 }
+
+/// Addresses are opened when asked for, by a `curl` that knows three answers.
+#[cfg(unix)]
+#[test]
+fn an_address_from_memory_is_opened_only_when_asked() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let repo = repo.path().canonicalize().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let asked = home.path().join("asked");
+    let script = format!(
+        "#!/bin/sh\nfor url; do :; done\necho \"$url\" >> '{}'\ncase \"$url\" in\n*gone) printf 'no\\n404\\t%s\\ttext/html' \"$url\";;\n*login) printf 'no\\n403\\t%s\\ttext/html' \"$url\";;\n*) printf '<title>The tiny guide</title>\\n200\\t%s\\ttext/html' \"$url\";;\nesac\n",
+        asked.display()
+    );
+    std::fs::write(bin.join("curl"), script).unwrap();
+    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let code = "export const links = [\n  \"https://tiny.dev/guide\",\n  \"https://tiny.dev/gone\",\n  \"https://tiny.dev/login\",\n  \"https://tiny.dev/find?key=1\",\n];\n";
+    std::fs::write(repo.join("links.mjs"), code).unwrap();
+    let slug: String = repo.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let folder = home.path().join(".claude/projects").join(slug);
+    std::fs::create_dir_all(&folder).unwrap();
+    let lines = [
+        json!({ "type": "user", "cwd": repo, "message": { "role": "user", "content": "Write links.mjs" } }),
+        json!({ "type": "assistant", "cwd": repo, "message": { "role": "assistant", "content": [{ "type": "tool_use", "id": "w", "name": "Write", "input": { "file_path": repo.join("links.mjs"), "content": code } }] } }),
+        json!({ "type": "user", "cwd": repo, "message": { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "w", "content": "done" }] } }),
+    ];
+    std::fs::write(folder.join("one.jsonl"), lines.map(|line| line.to_string()).join("\n")).unwrap();
+
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_byheart")).env_clear().env("HOME", home.path()).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).current_dir(&repo).args(args).output().unwrap();
+    assert!(run(&["check"]).status.success());
+    assert!(!asked.exists(), "nothing is opened without --links");
+
+    let check = run(&["check", "--links"]);
+    let said = String::from_utf8_lossy(&check.stdout).into_owned();
+    assert_eq!(check.status.code(), Some(1));
+    assert!(said.lines().count() == 1 && said.contains("https://tiny.dev/gone") && said.contains("answers 404"), "{said}");
+    let mut opened: Vec<String> = std::fs::read_to_string(&asked).unwrap().lines().filter(|line| line.starts_with("https")).map(str::to_owned).collect();
+    opened.sort();
+    assert_eq!(opened, ["https://tiny.dev/", "https://tiny.dev/gone", "https://tiny.dev/guide", "https://tiny.dev/login"], "what holds a key is left alone, and the root tells whether there are pages");
+
+    let audit = run(&["audit", "--links"]);
+    let said = String::from_utf8_lossy(&audit.stdout).into_owned();
+    assert!(said.contains("The tiny guide"), "{said}");
+}

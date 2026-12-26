@@ -6,6 +6,7 @@ mod comments;
 mod dated;
 mod exports;
 mod gate;
+mod links;
 mod origin;
 mod own;
 mod report;
@@ -25,6 +26,7 @@ use clap::{Args, Parser, Subcommand};
 use calls::wrote;
 use dated::Dated;
 use origin::{Origin, Traced, instructions, relative, writes};
+use claim::Class;
 use report::{Finding, Nothing, Report, blind, by, name, nothing, open, own_names, places, reports, sure, undecided, verify, works, wrong};
 use typed::typed;
 use verify::{Installed, Verdict};
@@ -47,6 +49,21 @@ struct Which {
     /// Every session that wrote to this repository.
     #[arg(long, conflicts_with = "session")]
     all: bool,
+    /// Open the addresses written by heart, too. Nothing else here uses the network.
+    #[arg(long)]
+    links: bool,
+}
+
+impl Which {
+    fn reports(&self, repo: &Path) -> Vec<Report> {
+        let mut found = reports(repo, self.session.as_deref(), self.all);
+        if self.links
+            && let Some(why) = links::check(repo, &mut found)
+        {
+            found.iter_mut().for_each(|report| report.links_unchecked = Some(why.clone()));
+        }
+        found
+    }
 }
 
 #[derive(Subcommand)]
@@ -139,7 +156,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let repo = repo.canonicalize().with_context(|| format!("{} is not a folder", repo.display()))?;
     match cli.command {
         Command::Audit { which, json, markdown } => {
-            let found = reports(&repo, which.session.as_deref(), which.all);
+            let found = which.reports(&repo);
             if found.is_empty() {
                 bail!(match nothing(&repo, which.session.as_deref()) {
                     Nothing::Named => NAMELESS.to_owned(),
@@ -155,7 +172,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         }
         Command::Check { which } => {
-            return Ok(check(&repo, which.session.as_deref(), &reports(&repo, which.session.as_deref(), which.all)));
+            return Ok(check(&repo, which.session.as_deref(), &which.reports(&repo)));
         }
         Command::Blame { file } => blame(&repo, &file)?,
         Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload)?,
@@ -182,8 +199,15 @@ fn check(repo: &Path, only: Option<&str>, reports: &[Report]) -> ExitCode {
     for why in reports.iter().filter_map(|report| report.calls_unchecked.as_ref()).collect::<BTreeSet<_>>() {
         eprintln!("calls were not checked: {why}");
     }
+    let links = reports.iter().find_map(|report| report.links_unchecked.as_ref());
+    if let Some(why) = links {
+        eprintln!("links were not checked: {why}");
+    }
     if !clean {
         return ExitCode::FAILURE;
+    }
+    if links.is_some() {
+        return ExitCode::from(2);
     }
     if reports.is_empty() {
         match nothing(repo, only) {
@@ -222,9 +246,12 @@ fn page(reports: &[Report]) -> String {
             out.push_str(&format!("\n**{title}**\n\n| What | Where | |\n| --- | --- | --- |\n{}", rows.concat()));
         }
     };
-    let mut bad: Vec<String> = reports.iter().flat_map(|report| wrong(&report.findings)).map(|(finding, why)| format!("| `{}` | `{}` | {}{} |\n", cell(&name(&finding.traced)), cell(&places(&finding.traced)), cell(why), by(finding.subagent.as_ref()))).collect();
+    let row = |(finding, why): (&Finding, &str)| format!("| `{}` | `{}` | {}{} |\n", cell(&name(&finding.traced)), cell(&places(&finding.traced)), cell(why), by(finding.subagent.as_ref()));
+    let (dead, bad): (Vec<_>, Vec<_>) = reports.iter().flat_map(|report| wrong(&report.findings)).partition(|(finding, _)| finding.traced.claim.class == Class::Url);
+    let mut bad: Vec<String> = bad.into_iter().map(row).collect();
     bad.extend(reports.iter().flat_map(|report| &report.misfits).map(|misfit| format!("| `{}` | `{}:{}` | {}{} |\n", cell(&misfit.name), cell(&misfit.file), misfit.line, cell(&misfit.why), by(misfit.subagent.as_ref()))));
     table("Does not match the installed packages", bad);
+    table("Addresses that lead nowhere", dead.into_iter().map(row).collect());
     let old = reports.iter().flat_map(|report| &report.dated).map(|item| format!("| `{} ({})` | `{}:{}` | {} |\n", cell(&item.name), cell(&item.of), cell(&item.file), item.line, item.note.as_deref().unwrap_or_default().replace('|', "\\|")));
     table("Works, but the installed version has deprecated it", old.collect());
     let open = reports.iter().flat_map(|report| &report.findings).filter(|finding| open(finding) && !finding.traced.ran);
@@ -235,6 +262,9 @@ fn page(reports: &[Report]) -> String {
     }
     for why in unchecked(|report| report.dated_unchecked.as_ref()) {
         out.push_str(&format!("\nDeprecated names were not checked: {why}.\n"));
+    }
+    for why in unchecked(|report| report.links_unchecked.as_ref()) {
+        out.push_str(&format!("\nLinks were not checked: {why}.\n"));
     }
     let sessions = match reports {
         [one] => format!("session `{}`", short(&one.session)),
@@ -249,7 +279,7 @@ fn print(report: &Report) {
     let read = count(|origin| matches!(origin, Origin::Read { .. }));
     let told = count(|origin| *origin == Origin::Told);
     println!("{} {}", report.agent, report.session);
-    println!("  {} claims: {read} read, {told} told, {heart} by heart", report.findings.len());
+    println!("  {} claim{}: {read} read, {told} told, {heart} by heart", report.findings.len(), if report.findings.len() == 1 { "" } else { "s" });
     match report.subagents {
         0 => {}
         1 => println!("  1 subagent wrote a part of it"),
@@ -296,8 +326,19 @@ fn print(report: &Report) {
             rows.iter().for_each(|finding| println!("    {}  {}{}", name(&finding.traced), finding.traced.file, by(finding.subagent.as_ref())));
         }
     }
-    let holds = report.findings.iter().filter(|finding| matches!(finding.check, Some(Verdict::Holds(_)))).count();
-    println!("\n  by heart, and right: {holds}");
+    // An address may open and still be of something else; its title tells.
+    let opens: Vec<String> = report.findings.iter().filter(|finding| finding.traced.claim.class == Class::Url).filter_map(|finding| match &finding.check {
+        Some(Verdict::Holds(title)) => Some(format!("    {}  {title}", finding.traced.claim.text)),
+        _ => None,
+    }).collect();
+    if !opens.is_empty() {
+        println!("\n  by heart, and opens: is it the page you mean? ({})", opens.len());
+        opens.iter().for_each(|row| println!("{}", row.trim_end()));
+    }
+    let holds = report.findings.iter().filter(|finding| matches!(finding.check, Some(Verdict::Holds(_)))).count() - opens.len();
+    if heart > opens.len() {
+        println!("\n  by heart, and right: {holds}");
+    }
     match undecided(report) {
         0 => {}
         count => println!("  by heart, not decided: {count} method{} (listed by --json)", if count == 1 { "" } else { "s" }),
@@ -307,6 +348,9 @@ fn print(report: &Report) {
     }
     if let Some(why) = &report.dated_unchecked {
         println!("  deprecated names were not checked: {why}");
+    }
+    if let Some(why) = &report.links_unchecked {
+        println!("  links were not checked: {why}");
     }
     println!();
 }
@@ -480,16 +524,16 @@ fn finding(item: &Traced, why: &str, subagent: Option<&String>, installed: &Inst
 #[cfg(test)]
 mod tests {
     use super::*;
-    use claim::{Claim, Class};
+    use claim::Claim;
 
     #[test]
     fn a_method_nobody_can_place_is_counted_not_listed() {
         let finding = |class, text: &str| {
             let traced = Traced { claim: Claim::of(class, text, "x"), file: "a.ts".into(), also: Vec::new(), origin: Origin::Heart, ran: false };
-            Finding { traced, check: Some(Verdict::Open), mended: false, decided: false, subagent: None }
+            Finding { traced, check: Some(Verdict::Open), mended: false, gone: false, decided: false, subagent: None }
         };
         let findings = vec![finding(Class::Method, "toEqual"), finding(Class::Method, "atan2"), finding(Class::Url, "https://api.example.com/v2")];
-        let report = Report { agent: "x".into(), session: "0a1b2c3d-0000-4000-8000-000000000000".into(), at: None, subagents: 2, findings, misfits: Vec::new(), dated: vec![Dated { file: "a.ts".into(), line: 4, name: "email".into(), of: "zod".into(), note: Some("Use `z.email()` instead.".into()), subagent: None }], calls_unchecked: Some("TypeScript gave no answer".into()), dated_unchecked: Some("TypeScript was not found".into()) };
+        let report = Report { agent: "x".into(), session: "0a1b2c3d-0000-4000-8000-000000000000".into(), at: None, subagents: 2, findings, misfits: Vec::new(), dated: vec![Dated { file: "a.ts".into(), line: 4, name: "email".into(), of: "zod".into(), note: Some("Use `z.email()` instead.".into()), subagent: None }], calls_unchecked: Some("TypeScript gave no answer".into()), dated_unchecked: Some("TypeScript was not found".into()), links_unchecked: None };
         assert_eq!(undecided(&report), 2);
         let page = page(&[report]);
         assert!(page.contains("api.example.com") && !page.contains("toEqual") && page.contains("3 of 3") && page.contains("2 methods could not be decided."), "{page}");

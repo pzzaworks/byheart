@@ -70,7 +70,8 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
 - **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
-- **Stays local.** One binary, no account, no server, no telemetry.
+- **Opens links, if you ask.** With `--links`, web addresses written from memory are opened. You hear which ones lead nowhere, and what the others are titled.
+- **Stays local.** One binary, no account, no server, no telemetry. Only `--links` uses the network.
 
 ## Installation
 
@@ -110,6 +111,7 @@ Or look back, in the project your agent just worked in:
 
 ```bash
 byheart audit                     # the newest conversation, subagents included
+byheart audit --links             # open the addresses written from memory, too
 byheart blame server.ts           # the origin of every claim, beside its line
 byheart check                     # exit 1 when an import or a memory does not hold, 2 when it could not look
 ```
@@ -126,7 +128,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request |
+| `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it. See [exit codes](#exit-codes) |
 | `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
@@ -151,6 +153,27 @@ When imports could be checked and calls could not, standard error says that too,
 ```text
 calls were not checked: TypeScript stopped at server.ts:4: Variable declaration expected
 ```
+
+### Links
+
+An agent also writes web addresses from memory. `byheart audit --links` opens them (from the next version on, or with `cargo install --git https://github.com/pzzaworks/byheart byheart`):
+
+```text
+  by heart, and wrong (1)
+    url https://github.com/LouisBarranqueiro/react-popper-tooltip  src/sources.ts  answers 404: gone, or private
+
+  by heart, and opens: is it the page you mean? (2)
+    https://arxiv.org/abs/1907.05620  [1907.05620] iFixR: Bug Report driven Program Repair
+    https://github.com/lukeed/polka  GitHub - lukeed/polka: A micro web server so fast, it'll make you dance! :dancers: · GitHu...
+```
+
+The title is there because an address can open and still be of something else, as with one wrong digit in the number of a paper. `byheart check --links` fails on addresses that lead nowhere.
+
+- It opens an address with `curl`, and only one that is still in your code. The hooks never do.
+- It leaves out addresses with a `?`, a port, a password or something like a key in them, webhooks, APIs, and everything that leads into your own network, also by way of a redirect.
+- It leaves out the starts of longer addresses, such as `"https://example.org/users/" + id` or a `BASE_URL`.
+- A site that wants a login or turns robots away says nothing, so its address stays "not confirmed". So does a repository of the account this project is pushed to, which may be private.
+- When no address answers at all, `check` ends with 2: it could not look.
 
 ### In a pull request
 

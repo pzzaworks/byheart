@@ -1,15 +1,15 @@
 //! What a conversation wrote, checked. Each log is traced by itself: what the
 //! main agent has read, its subagents have not seen.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
 
-use agent_sessions::{Session, map_sessions};
+use agent_sessions::{Session, Source, discover, latest, map_sessions, map_sources};
 use serde::{Deserialize, Serialize};
 
 use crate::calls::{Answer, Gaps, Misfit, ask, wrote};
-use crate::claim::{Class, Language, claims, language};
+use crate::claim::{Claim, Class, Language, claims, language};
 use crate::dated::Dated;
 use crate::origin::{Origin, Traced, instructions, last_run, trace, written};
 use crate::verify::{Installed, Verdict, declared_in};
@@ -25,6 +25,9 @@ pub struct Finding {
     /// Wrong at first, and gone from the file since.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mended: bool,
+    /// Nothing here can tell whether it was right, and no file says it any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
     /// Whether what is installed could tell anything about it.
     #[serde(skip)]
     pub decided: bool,
@@ -71,6 +74,9 @@ pub struct Report {
     /// Why nobody could tell whether something is deprecated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dated_unchecked: Option<String>,
+    /// Why the addresses could not be opened, when that was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub links_unchecked: Option<String>,
 }
 
 fn none(count: &usize) -> bool {
@@ -85,7 +91,7 @@ pub fn own_names(repo: &Path) -> LazyLock<HashSet<String>, impl FnOnce() -> Hash
 
 /// What a session wrote into `repo`, unless that claims nothing.
 pub fn work(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str) -> bool) -> Option<Work> {
-    let findings: Vec<Finding> = trace(session, repo, told, own).into_iter().map(|traced| Finding { traced, check: None, mended: false, decided: false, subagent: None }).collect();
+    let findings: Vec<Finding> = trace(session, repo, told, own).into_iter().map(|traced| Finding { traced, check: None, mended: false, gone: false, decided: false, subagent: None }).collect();
     if findings.is_empty() {
         return None;
     }
@@ -103,9 +109,30 @@ pub fn work(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str) 
     })
 }
 
-/// Whether the file still says what the agent once wrote there.
-fn standing(repo: &Path, item: &Traced) -> bool {
-    std::fs::read_to_string(repo.join(&item.file)).is_ok_and(|code| claims(&item.file, &code).contains(&item.claim))
+/// What the files say now. Each is read once, however much was written to it.
+struct Now<'a> {
+    repo: &'a Path,
+    /// `None` for a file that is not there.
+    files: HashMap<String, Option<HashSet<Claim>>>,
+}
+
+impl<'a> Now<'a> {
+    fn new(repo: &'a Path) -> Self {
+        Self { repo, files: HashMap::new() }
+    }
+
+    fn claims(&mut self, file: &str) -> Option<&HashSet<Claim>> {
+        let read = || std::fs::read_to_string(self.repo.join(file)).ok().map(|code| claims(file, &code).into_iter().collect());
+        if !self.files.contains_key(file) {
+            self.files.insert(file.to_owned(), read());
+        }
+        self.files.get(file)?.as_ref()
+    }
+
+    /// Whether the file still says what the agent once wrote there.
+    fn holds(&mut self, item: &Traced) -> bool {
+        self.claims(&item.file).is_some_and(|claims| claims.contains(&item.claim))
+    }
 }
 
 /// Whether an installed package tells for sure what this import can name.
@@ -115,7 +142,7 @@ pub fn sure(item: &Traced) -> bool {
 
 /// Checks one claim in every file it was written to. A mistake that still
 /// stands somewhere counts, and only there.
-fn judge(finding: &mut Finding, repo: &Path, installed: &mut Installed, compiler: &Answer) {
+fn judge(finding: &mut Finding, now: &mut Now, installed: &mut Installed, compiler: &Answer) {
     let heart = finding.traced.origin == Origin::Heart;
     let counts = heart || sure(&finding.traced);
     if !counts && finding.traced.claim.class != Class::Package {
@@ -130,14 +157,16 @@ fn judge(finding: &mut Finding, repo: &Path, installed: &mut Installed, compiler
         return;
     }
     let (wrong, right): (Vec<_>, Vec<_>) = checked.into_iter().partition(|(_, check)| matches!(check, Verdict::Missing(_)));
-    let mut left = wrong.iter().filter(|(item, _)| standing(repo, item));
-    if let Some((first, check)) = left.next() {
-        finding.traced.also = left.map(|(item, _)| item.file.clone()).collect();
+    let left: Vec<_> = wrong.iter().filter(|(item, _)| now.holds(item)).collect();
+    if let [(first, check), rest @ ..] = left.as_slice() {
+        finding.traced.also = rest.iter().map(|(item, _)| item.file.clone()).collect();
         finding.traced.file.clone_from(&first.file);
         finding.check = Some(check.clone());
     } else if heart {
         finding.mended = !wrong.is_empty();
         finding.check = wrong.into_iter().chain(right).next().map(|(_, check)| check);
+        // A file that is not there may only have another name now.
+        finding.gone = finding.check == Some(Verdict::Open) && !items.iter().any(|item| now.claims(&item.file).is_none() || now.holds(item));
     }
 }
 
@@ -147,8 +176,9 @@ pub fn verify(works: &mut [Work], repo: &Path, own: &dyn Fn(&str) -> bool) -> Ga
     let mut installed = Installed::new(repo);
     let files: HashSet<&str> = works.iter().flat_map(|work| work.wrote.keys().map(String::as_str)).collect();
     let answer = ask(repo, &files, own, &mut installed);
+    let mut now = Now::new(repo);
     for work in works {
-        work.findings.iter_mut().for_each(|finding| judge(finding, repo, &mut installed, &answer));
+        work.findings.iter_mut().for_each(|finding| judge(finding, &mut now, &mut installed, &answer));
         let own = |file: &str, line| work.wrote.get(file).is_some_and(|added| wrote(added, repo, file, line));
         // A name the agent saw in the project is the project's habit, not a memory.
         let heart = |name: &str| work.findings.iter().any(|finding| finding.traced.origin == Origin::Heart && finding.traced.claim.text == name);
@@ -176,6 +206,7 @@ pub fn join(session: String, mut works: Vec<Work>, gaps: &Gaps) -> Report {
         dated: Vec::new(),
         calls_unchecked: None,
         dated_unchecked: None,
+        links_unchecked: None,
     };
     let runs: Vec<Option<String>> = works.iter().map(|work| work.ran.clone()).collect();
     for work in works {
@@ -213,7 +244,7 @@ fn reasons(findings: &[Finding], gaps: &BTreeMap<String, String>, concerns: impl
 
 /// Adds a finding, or its files to the one that says the same already.
 fn add(all: &mut Vec<Finding>, mut new: Finding) {
-    let kind = |finding: &Finding| (std::mem::discriminant(&finding.traced.origin), finding.check.as_ref().map(std::mem::discriminant), finding.mended);
+    let kind = |finding: &Finding| (std::mem::discriminant(&finding.traced.origin), finding.check.as_ref().map(std::mem::discriminant), finding.mended, finding.gone);
     let same = |finding: &Finding| finding.traced.claim == new.traced.claim && kind(finding) == kind(&new);
     // One mistake is one thing to correct, wherever each of them had it from.
     let missing = |finding: &Finding| !finding.mended && matches!(finding.check, Some(Verdict::Missing(_)));
@@ -238,13 +269,26 @@ pub fn works(repo: &Path, told: &[String], own: &(impl Fn(&str) -> bool + Sync),
     map_sessions(&[repo], |session| wanted(session).then(|| work(session, repo, told, own)).flatten()).0
 }
 
+/// The newest conversation that wrote to `repo`, each of its logs apart.
+fn newest(repo: &Path, told: &[String], own: &(impl Fn(&str) -> bool + Sync)) -> Vec<Work> {
+    let sources = discover(&[repo]);
+    let Some(last) = latest(sources.clone(), &[repo], |session| work(session, repo, told, own).map(|work| (work.at.clone(), work))) else { return Vec::new() };
+    // Claude Code names the files of a conversation, or their folder, after it.
+    // Its older versions put the logs of all subagents beside them instead.
+    let beside = |file: &Path| file.file_name().is_some_and(|name| name.to_string_lossy().starts_with("agent-")) && !file.components().any(|part| part.as_os_str() == "subagents");
+    let kin = |source: &Source| source.agent != "claude" || source.file.to_string_lossy().contains(&last.conversation) || beside(&source.file);
+    let sources: Vec<Source> = sources.into_iter().filter(kin).collect();
+    map_sources(&sources, &[repo], |session| (session.conversation() == last.conversation).then(|| work(session, repo, told, own)).flatten()).0
+}
+
 /// The newest conversation, with its subagents: or the one whose id begins like
 /// `only`, or all of them.
 pub fn reports(repo: &Path, only: Option<&str>, all: bool) -> Vec<Report> {
     let own = own_names(repo);
     let own = |name: &str| own.contains(name);
     let is = |id: &str| only.is_none_or(|start| id.starts_with(start));
-    let mut works = works(repo, &instructions(repo), &own, |session| is(&session.id) || is(session.conversation()));
+    let told = instructions(repo);
+    let mut works = if only.is_none() && !all { newest(repo, &told, &own) } else { works(repo, &told, &own, |session| is(&session.id) || is(session.conversation())) };
     // A subagent that is asked for by its own id stands for itself.
     let group = |work: &Work| if is(&work.conversation) { work.conversation.clone() } else { work.id.clone() };
     if !all {
@@ -291,11 +335,11 @@ pub fn wrong(findings: &[Finding]) -> impl Iterator<Item = (&Finding, &str)> {
 /// to the language or to any value, so one that no package names is no sign of
 /// trouble; such methods are only counted.
 pub fn open(finding: &Finding) -> bool {
-    finding.check == Some(Verdict::Open) && finding.traced.claim.class != Class::Method
+    finding.check == Some(Verdict::Open) && !finding.gone && finding.traced.claim.class != Class::Method
 }
 
 pub fn undecided(report: &Report) -> usize {
-    report.findings.iter().filter(|finding| finding.check == Some(Verdict::Open) && !open(finding)).count()
+    report.findings.iter().filter(|finding| finding.check == Some(Verdict::Open) && !finding.gone && !open(finding)).count()
 }
 
 /// Whether there were packages and imports to look up, and not one of them
@@ -343,8 +387,8 @@ mod tests {
         std::fs::write(repo.path().join("b.ts"), wrong).unwrap();
         let judged = |origin: Origin, also: &[&str]| {
             let traced = Traced { also: also.iter().map(ToString::to_string).collect(), ..traced(Claim::of(Class::Symbol, "getInfo", "hono"), "a.ts", origin) };
-            let mut finding = Finding { traced, check: None, mended: false, decided: false, subagent: None };
-            judge(&mut finding, repo.path(), &mut Installed::new(repo.path()), &Answer::default());
+            let mut finding = Finding { traced, check: None, mended: false, gone: false, decided: false, subagent: None };
+            judge(&mut finding, &mut Now::new(repo.path()), &mut Installed::new(repo.path()), &Answer::default());
             (matches!(finding.check, Some(Verdict::Missing(_))), finding.mended, places(&finding.traced))
         };
         let read = || Origin::Read { source: "$ npx tsc".into(), faded: false };
@@ -358,16 +402,16 @@ mod tests {
     fn a_mistake_that_left_the_file_no_longer_stands() {
         let repo = tempfile::tempdir().unwrap();
         let item = traced(Claim::of(Class::Symbol, "eq", "orm/core"), "a.ts", Origin::Heart);
-        assert!(!standing(repo.path(), &item), "a deleted file claims nothing");
+        assert!(!Now::new(repo.path()).holds(&item), "a deleted file claims nothing");
         std::fs::write(repo.path().join("a.ts"), "import { eq, table } from 'orm/core';").unwrap();
-        assert!(standing(repo.path(), &item));
+        assert!(Now::new(repo.path()).holds(&item));
         std::fs::write(repo.path().join("a.ts"), "import { eq } from 'orm';\nimport { table } from 'orm/core';").unwrap();
-        assert!(!standing(repo.path(), &item));
+        assert!(!Now::new(repo.path()).holds(&item));
     }
 
     #[test]
     fn a_conversation_says_who_wrote_what() {
-        let finding = |file: &str, origin: Origin| Finding { traced: traced(Claim::of(Class::Symbol, "start", "tiny"), file, origin), check: Some(Verdict::Open), mended: false, decided: false, subagent: None };
+        let finding = |file: &str, origin: Origin| Finding { traced: traced(Claim::of(Class::Symbol, "start", "tiny"), file, origin), check: Some(Verdict::Open), mended: false, gone: false, decided: false, subagent: None };
         let work = |id: &str, helper: bool, at: &str, ran: Option<&str>, findings: Vec<Finding>| Work { agent: "x".into(), id: id.into(), conversation: "one".into(), helper, at: Some(at.into()), ran: ran.map(str::to_owned), findings, wrote: BTreeMap::new(), misfits: Vec::new(), dated: Vec::new() };
         let works = || vec![
             work("late", true, "4", None, vec![finding("c.ts", Origin::Heart)]),
@@ -389,7 +433,7 @@ mod tests {
 
     #[test]
     fn one_mistake_counts_once() {
-        let wrong = |file: &str, origin: Origin, mended: bool, subagent: Option<&str>| Finding { traced: traced(Claim::of(Class::Symbol, "launch", "tiny"), file, origin), check: Some(Verdict::Missing("not exported by tiny".into())), mended, decided: true, subagent: subagent.map(str::to_owned) };
+        let wrong = |file: &str, origin: Origin, mended: bool, subagent: Option<&str>| Finding { traced: traced(Claim::of(Class::Symbol, "launch", "tiny"), file, origin), check: Some(Verdict::Missing("not exported by tiny".into())), mended, gone: false, decided: true, subagent: subagent.map(str::to_owned) };
         let read = || Origin::Read { source: "a.ts".into(), faded: false };
         let mut all = Vec::new();
         // The main agent had read what its subagent wrote by heart.
@@ -402,7 +446,7 @@ mod tests {
 
     #[test]
     fn a_reason_is_given_for_what_was_written() {
-        let finding = |class, file: &str, origin: Origin| Finding { traced: traced(Claim::of(class, "start", "tiny"), file, origin), check: None, mended: false, decided: false, subagent: None };
+        let finding = |class, file: &str, origin: Origin| Finding { traced: traced(Claim::of(class, "start", "tiny"), file, origin), check: None, mended: false, gone: false, decided: false, subagent: None };
         let work = |findings: Vec<Finding>| Work { agent: "x".into(), id: "one".into(), conversation: "one".into(), helper: false, at: None, ran: None, findings, wrote: BTreeMap::new(), misfits: Vec::new(), dated: Vec::new() };
         let gaps = || {
             let files = |list: &[(&str, &str)]| list.iter().map(|(file, why)| (file.to_string(), why.to_string())).collect();

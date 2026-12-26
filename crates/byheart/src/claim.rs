@@ -79,6 +79,8 @@ fn regex(pattern: &str) -> Regex {
 }
 
 static URL: LazyLock<Regex> = LazyLock::new(|| regex(r#"https?://[^\s"'`<>()\\{}$,;]+"#));
+/// `xmlns="`, `xmlns:soap="` or `xmlns: '`: a name that only looks like an address.
+static NAMESPACE: LazyLock<Regex> = LazyLock::new(|| regex(r#"xmlns(?::[\w-]+)?["']?\]?\s*[=:]\s*\\?["'`]$"#));
 static MODEL: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"["'`]((?:[\w.-]+/)?(?:gpt|claude|gemini|grok|llama|mistral|deepseek|qwen|kimi|glm|o\d)-?[\w.:-]*\d[\w.:-]*)["'`]"#)
 });
@@ -201,11 +203,13 @@ type Found = Vec<(Claim, usize)>;
 fn found(path: &str, code: &str) -> Found {
     let mut out = Vec::new();
     let Some(language) = language(path) else { return out };
+    // What a test works on is not there to be opened.
+    let test = path.split(['/', '.', '_', '-']).any(|part| matches!(part, "test" | "tests" | "spec" | "specs" | "fixtures"));
     for hit in URL.find_iter(code) {
         let url = hit.as_str().trim_end_matches(['.', '/', ':']);
         let host = url.split('/').nth(2).unwrap_or_default();
-        let made_up = ["localhost", "127.0.0.1", "0.0.0.0", "example.", "www.w3.org", "schema.org"].iter().any(|name| host.contains(name));
-        if !made_up && host.contains('.') {
+        let made_up = ["localhost", "127.0.0.1", "0.0.0.0", "example.", "schema.org"].iter().any(|name| host.contains(name)) || (host == "www.w3.org" && !url.contains("/TR/") && !url.contains("/WAI/"));
+        if !made_up && host.contains('.') && !test && !NAMESPACE.is_match(crate::links::before(code, hit.start())) {
             out.push((Claim::new(Class::Url, url), hit.start()));
         }
     }
