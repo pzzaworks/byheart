@@ -26,6 +26,7 @@ close(force?: boolean): Promise<void>;
 
 ## RateLimiterOptions  from 'bullmq'
 node_modules/bullmq/dist/esm/interfaces/rate-limiter-options.d.ts:1
+// goes into: WorkerOptions.limiter, for new Worker(name, processor, args)
 export interface RateLimiterOptions {
   max: number; // Max number of jobs to process in the time period specified in `duration`
   duration: number; // Time in milliseconds. During this time, a maximum of `max` jobs will be processed
@@ -87,6 +88,7 @@ The transcript knows the difference: it holds everything the agent read before i
 ## Features
 
 - **One answer for a package.** `byheart look <package> <names>` follows re-exports, inherited options and generics, and prints what the names need to be used. A wrong name gets the closest real ones.
+- **Says where an option goes.** `RateLimiterOptions` alone does not tell you that it is the `limiter` of a worker. The answer does, down to the call that takes it.
 - **Agents use it by themselves.** After `byheart init`, each session and subagent hears which versions are installed and how to ask.
 - **Fits in one reading.** An agent is shown about 30,000 characters of a result. The answer stays below that and says what it left out. Options keep their explanations longest.
 - **Knows which paths load.** An import path that needs a package you do not have is marked, with the name of what is missing.

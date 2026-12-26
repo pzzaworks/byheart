@@ -10,7 +10,7 @@ use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::claim::package;
-use crate::declare::Sort;
+use crate::declare::{Code, Kind, Sort};
 use crate::exports::{Entry, entry, for_one_runtime, left_out, manifest, near, plain, target};
 use crate::guides::{self, Passage};
 use crate::library::{Found, Library, Role, Space, declares, distinct};
@@ -21,7 +21,9 @@ use crate::show::{Measure, SENTENCE, WHOLE as WORDS, about, beside, body, define
 /// Agents put longer output in a file, and reading that costs them a step.
 const MOST: usize = 27_000;
 /// Left free for the line that says what is missing.
-const TAIL: usize = 700;
+const TAIL: usize = 900;
+/// Some agents go on to read the source of a package from top to bottom to be sure.
+const ENOUGH: &str = "\n// Read from the installed package just now; the .d.ts files say no more about these names. This is enough to write the code, so write it. Open the source for one question that is still open, not to confirm this.\n";
 /// What the types behind the asked names get, by how much they matter. The
 /// rest of them are only named.
 const USED: [usize; 4] = [12_000, 4_000, 4_000, 0];
@@ -626,6 +628,73 @@ impl Installed {
         out
     }
 
+    /// Where a value of an asked type is handed over, the shortest way first:
+    /// `RateLimiterOptions` alone does not say that it is the `limiter` of a worker.
+    fn goes(&mut self, found: &Found, steps: usize) -> Vec<(usize, String)> {
+        let Some(name) = found.item().filter(|item| matches!(item.sort, Sort::Interface | Sort::Type)).map(|item| item.name.clone()) else { return Vec::new() };
+        let mut out: Vec<(usize, String)> = Vec::new();
+        for space in self.with(&name) {
+            let code = &space.file.code;
+            for (at, item) in space.scope().items.iter().enumerate() {
+                let holder = Found::Item(space.clone(), at);
+                if holder.place() == found.place() || !self.usable(&holder) {
+                    continue;
+                }
+                let members = match item.sort {
+                    Sort::Class | Sort::Interface => code.members(item.body.clone()),
+                    Sort::Type if code.is(item.body.start, b'{') => code.members(item.body.start + 1..item.body.end.saturating_sub(1)),
+                    _ => Vec::new(),
+                };
+                let mut on = item.sort == Sort::Interface && self.names(&holder, found, Role::Part);
+                // `<TOOLS extends ToolSet>(options: { tools: TOOLS })` takes one too.
+                let open = item.body.start;
+                let bound = code.is(open, b'<') && (open..code.next(open)).any(|at| code.word(at) == name);
+                if item.sort == Sort::Function && (bound || self.names(&holder, found, Role::Taken)) {
+                    out.push((1, format!("{}({})", item.name, takes(code, item.body.start))));
+                }
+                for member in members.into_iter().filter(|member| !member.hidden && !member.name.is_empty()) {
+                    let (own, called) = (member.name.clone(), matches!(code.kind(member.rest.start), Some(Kind::Mark(b'('))));
+                    let given = takes(code, member.rest.start);
+                    let part = Found::Member(space.clone(), item.name.clone(), member);
+                    match item.sort {
+                        Sort::Class if self.names(&part, found, Role::Taken) => out.push(if own == "constructor" { (0, format!("new {}({given})", item.name)) } else { (2, format!("{}.{own}({given})", item.name)) }),
+                        Sort::Class => {}
+                        _ if called && self.names(&part, found, Role::Taken) => out.push((2, format!("{}.{own}({given})", item.name))),
+                        _ if !called && self.names(&part, found, Role::Part) => {
+                            on = false;
+                            let then = if steps > 0 { self.goes(&holder, steps - 1).into_iter().next() } else { None };
+                            out.push(then.map_or((3, format!("{}.{own}", item.name)), |(rank, way)| (rank.max(1), format!("{}.{own}, for {way}", item.name))));
+                        }
+                        _ => {}
+                    }
+                }
+                // What one interface takes over from another goes where that one goes.
+                if on && steps > 0 {
+                    out.extend(self.goes(&holder, steps - 1).into_iter().take(1).map(|(rank, way)| (rank.max(1), way)));
+                }
+            }
+        }
+        out.sort_by_key(|(rank, way)| (*rank, way.len()));
+        let mut seen = HashSet::new();
+        out.retain(|(_, way)| seen.insert(way.clone()));
+        out.truncate(3);
+        out
+    }
+
+    /// Whether code that uses the package can name this.
+    fn usable(&mut self, holder: &Found) -> bool {
+        let Some(name) = holder.item().map(|item| item.name.clone()) else { return false };
+        let spaces: Vec<Space> = self.paths.iter().flat_map(|(_, spaces)| spaces.clone()).collect();
+        spaces.iter().any(|space| self.library.exported(space, &name).iter().any(|hit| hit.place() == holder.place()))
+    }
+
+    /// Whether `holder` mentions this very type, for this or for a closer use.
+    fn names(&mut self, holder: &Found, found: &Found, role: Role) -> bool {
+        let word = found.item().map(|item| item.name.clone());
+        let space = holder.space().clone();
+        Library::mentions(holder).into_iter().filter(|mention| mention.role == role && mention.path.last() == word.as_ref()).any(|mention| self.library.resolve(&space, &mention.path).iter().any(|hit| hit.place() == found.place()))
+    }
+
     /// The types that something mentions, with what each is for.
     fn related(&mut self, found: &Found) -> Vec<(Role, Found)> {
         let space = found.space().clone();
@@ -823,6 +892,10 @@ impl Installed {
                 {
                     before.push(format!("in {owner}:"));
                 }
+                let ways: Vec<String> = self.goes(&found, 2).into_iter().map(|(_, way)| way).collect();
+                if !ways.is_empty() {
+                    before.push(format!("// goes into: {}", ways.join("; ")));
+                }
                 asked.push(found.clone());
                 parts.push(Part { before, found });
             }
@@ -958,6 +1031,16 @@ fn calls(found: &Found) -> bool {
         Sort::Type => open(start) || code.word(start) == "typeof",
         _ => code.members(item.body.clone()).first().is_some_and(|member| open(member.all.start)),
     }
+}
+
+/// The names of what is taken in the brackets that open here.
+fn takes(code: &Code, open: usize) -> String {
+    let open = if code.is(open, b'<') { code.next(open) } else { open };
+    if !code.is(open, b'(') {
+        return String::new();
+    }
+    let names = code.parts(open + 1..code.next(open).saturating_sub(1), b',').into_iter().filter(|part| !part.is_empty());
+    names.map(|part| part.into_iter().find(|at| code.kind(*at) == Some(Kind::Word) || code.is(*at, b'{')).map_or("...", |at| if code.is(at, b'{') { "{...}" } else { code.word(at) })).collect::<Vec<_>>().join(", ")
 }
 
 /// Whether a type is named like the options of something.
@@ -1191,6 +1274,7 @@ fn fit(head: &str, path: &str, mut pieces: Vec<Piece>, passages: &[Passage], bod
     if !left.is_empty() {
         out.push_str(&format!("\n// Left out: {}\n", left.join("; ")));
     }
+    out.push_str(ENOUGH);
     out
 }
 

@@ -305,8 +305,9 @@ fn an_answer_stays_short_and_says_what_it_left_out() {
     let names: Vec<String> = (0..60).map(|at| format!("make{at}")).collect();
     let said = look(&names);
     names.iter().for_each(|name| has(&said, &[&format!("## {name}  from 'crowd'\n"), &format!("export declare function {name}(options: ")]));
-    let last = said.lines().last().unwrap();
-    assert!(last.starts_with("// Left out: ") && last.contains("more types: byheart look crowd Make") && last.contains(" more)"), "{last}");
+    let last = said.lines().rfind(|line| line.starts_with("// Left out: ")).unwrap();
+    assert!(said.trim_end().ends_with("not to confirm this."), "the end says that this is enough");
+    assert!(last.contains("more types: byheart look crowd Make") && last.contains(" more)"), "{last}");
 
     // One that is too long for itself is cut, with the way to the rest of it.
     let said = look(&["Wide".into(), "make1".into()]);
@@ -319,8 +320,32 @@ fn an_answer_stays_short_and_says_what_it_left_out() {
     // Even more names than fit: those left out are named.
     let many: Vec<String> = (0..60).flat_map(|at| [format!("make{at}"), format!("Make{at}Options"), format!("Make{at}Options.option1"), format!("Make{at}Options.option2"), format!("Make{at}Options.option3"), format!("Make{at}Options.option4"), format!("Make{at}Options.option5")]).collect();
     let said = look(&many);
-    let last = said.lines().last().unwrap();
+    let last = said.lines().rfind(|line| line.starts_with("// Left out: ")).unwrap();
     assert!(last.contains("names that did not fit: byheart look crowd Make"), "{last}");
+}
+
+#[test]
+fn options_say_where_they_go() {
+    let shop = shop();
+    write(shop.repo.path(), "node_modules/lanes/package.json", r#"{ "name": "lanes", "version": "1.0.0", "types": "index.d.ts" }"#);
+    let types = r#"
+export interface PaceOptions { max: number }
+export interface BaseOptions { pace?: PaceOptions }
+export interface RunnerOptions extends BaseOptions { name?: string }
+interface Inner { pace: PaceOptions }
+declare function secret(pace: PaceOptions): void;
+export declare class Runner {
+    constructor(name: string, options?: RunnerOptions);
+    slow(pace: PaceOptions): void;
+    private hidden(pace: PaceOptions): void;
+}
+export declare function run<P extends PaceOptions>({ pace }: { pace: P }, often: number): void;
+export {};
+"#;
+    write(shop.repo.path(), "node_modules/lanes/index.d.ts", types);
+    let (_, said, _) = shop.at("", &["look", "lanes", "PaceOptions", "RunnerOptions", "Runner"]);
+    has(&said, &["// goes into: run({...}, often); BaseOptions.pace, for new Runner(name, options); Runner.slow(pace)\n", "// goes into: new Runner(name, options)\n"]);
+    ["secret", "Inner", "hidden(pace)"].iter().for_each(|private| assert!(!said.lines().any(|line| line.starts_with("// goes into") && line.contains(private)), "{said}"));
 }
 
 #[test]
