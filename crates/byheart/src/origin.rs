@@ -244,11 +244,12 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str)
     // What the context held so far: text, where it came from, and whether a
     // compaction has passed since.
     struct Seen<'a> {
+        at: usize,
         text: &'a str,
         source: Option<String>,
         faded: bool,
     }
-    let mut seen: Vec<Seen> = told.iter().map(|text| Seen { text, source: None, faded: false }).collect();
+    let mut seen: Vec<Seen> = told.iter().map(|text| Seen { at: 0, text, source: None, faded: false }).collect();
     let mut calls: BTreeMap<&str, String> = BTreeMap::new();
     let mut mine: HashSet<String> = HashSet::new();
     let mut known: BTreeMap<Claim, usize> = BTreeMap::new();
@@ -258,13 +259,13 @@ pub fn trace(session: &Session, repo: &Path, told: &[String], own: impl Fn(&str)
     let last_run = last_run(session);
     for (at, event) in session.events.iter().enumerate() {
         match &event.kind {
-            EventKind::User(text) => seen.push(Seen { text, source: None, faded: false }),
+            EventKind::User(text) => seen.push(Seen { at, text, source: None, faded: false }),
             // A subagent's report or a hook's answer was read, not told.
-            EventKind::Notice(text) => seen.push(Seen { text, source: Some("a notice".into()), faded: false }),
+            EventKind::Notice(text) => seen.push(Seen { at, text, source: Some("a notice".into()), faded: false }),
             EventKind::Result { call, text, .. } => {
-                seen.push(Seen { text, source: Some(calls.get(call.as_str()).cloned().unwrap_or_default()), faded: false });
+                seen.push(Seen { at, text, source: Some(calls.get(call.as_str()).cloned().unwrap_or_default()), faded: false });
             }
-            EventKind::Compaction => seen.iter_mut().filter(|item| item.source.is_some()).for_each(|item| item.faded = true),
+            EventKind::Compaction { kept } => seen.iter_mut().filter(|item| item.source.is_some() && item.at + kept < at).for_each(|item| item.faded = true),
             EventKind::Agent(_) => {}
             EventKind::Call { id, name, input } => {
                 calls.insert(id, source(name, input, repo));
@@ -454,9 +455,12 @@ mod tests {
 
     #[test]
     fn compaction_fades_what_was_read() {
-        let [call, result] = read("1", "docs.md", "ky");
-        let found = origins(&session(vec![call, result, EventKind::Compaction, write("a.ts", "import ky from 'ky'")]));
-        assert_eq!(found["ky"], Origin::Read { source: "docs.md".into(), faded: true });
+        let after = |kept: usize| {
+            let [call, result] = read("1", "docs.md", "ky");
+            origins(&session(vec![call, result, EventKind::Compaction { kept }, write("a.ts", "import ky from 'ky'")]))["ky"].clone()
+        };
+        assert_eq!(after(0), Origin::Read { source: "docs.md".into(), faded: true });
+        assert_eq!(after(1), Origin::Read { source: "docs.md".into(), faded: false }, "the compaction kept it word for word");
     }
 
     #[test]
