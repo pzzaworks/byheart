@@ -1,6 +1,6 @@
 [package]
 name = "byheart"
-version = "0.5.0"
+version = "0.4.1"
 description = "Tells code an agent looked up from code it wrote from memory, and checks the memory against installed packages"
 repository = "https://github.com/pzzaworks/byheart"
 homepage = "https://byheart.pzza.works"
