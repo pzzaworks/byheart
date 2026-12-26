@@ -250,7 +250,7 @@ mod tests {
 
     fn session(kinds: Vec<EventKind>) -> Session {
         let events = kinds.into_iter().map(|kind| Event { cwd: Some("/r".into()), at: None, kind }).collect();
-        Session { agent: "x".into(), id: "s".into(), cwd: Some("/r".into()), sidechain: false, events }
+        Session { agent: "x".into(), id: "s".into(), cwd: Some("/r".into()), sidechain: false, conversation: None, events }
     }
 
     fn read(id: &str, path: &str, text: &str) -> [EventKind; 2] {

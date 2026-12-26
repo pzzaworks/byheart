@@ -136,7 +136,7 @@ fn verify(reports: &mut [Report], repo: &Path, own: &HashSet<String>) {
 
 fn reports(repo: &Path, which: &Which) -> anyhow::Result<Vec<Report>> {
     let (told, own) = (instructions(repo), declared_in(repo));
-    let (mut found, _) = map_sessions(repo, |session| {
+    let (mut found, _) = map_sessions(&[repo], |session| {
         let wanted = which.session.as_ref().is_none_or(|id| session.id.starts_with(id.as_str()));
         if wanted { report(session, repo, &told, &own) } else { None }
     });
@@ -156,6 +156,24 @@ fn wrong(report: &Report) -> impl Iterator<Item = (&Traced, &str)> {
         Some(Verdict::Missing(why)) => Some((&finding.traced, why.as_str())),
         _ => None,
     })
+}
+
+/// Whether nothing here can tell, and a person should look. A method may belong
+/// to the language or to any value, so one that no package names is no sign of
+/// trouble; such methods are only counted.
+fn open(finding: &Finding) -> bool {
+    finding.check == Some(Verdict::Open) && finding.traced.claim.class != claim::Class::Method
+}
+
+fn undecided(report: &Report) -> usize {
+    report.findings.iter().filter(|finding| finding.check == Some(Verdict::Open) && !open(finding)).count()
+}
+
+/// The start of a session's id, as `--session` takes it. Only a random id is
+/// told apart by its start; ids made from the time share theirs.
+fn short(id: &str) -> &str {
+    let random = id.len() == 36 && id.as_bytes()[14] == b'4' && id.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+    if random { &id[..8] } else { id }
 }
 
 fn name(item: &Traced) -> String {
@@ -230,6 +248,11 @@ fn page(reports: &[Report]) -> String {
     let count = |test: fn(&Origin) -> bool| reports.iter().flat_map(|report| &report.findings).filter(|finding| test(&finding.traced.origin)).count();
     let (heart, all) = (count(|origin| *origin == Origin::Heart), count(|_| true));
     let mut out = format!("### What the agent wrote from memory\n\n{heart} of {all} imports, methods and versions were not looked up.\n");
+    match reports.iter().map(undecided).sum() {
+        0 => {}
+        1 => out.push_str("1 method could not be decided.\n"),
+        many => out.push_str(&format!("{many} methods could not be decided.\n")),
+    }
     let mut table = |title: &str, rows: Vec<String>| {
         if !rows.is_empty() {
             out.push_str(&format!("\n**{title}**\n\n| What | Where | |\n| --- | --- | --- |\n{}", rows.concat()));
@@ -238,9 +261,13 @@ fn page(reports: &[Report]) -> String {
     let mut bad: Vec<String> = reports.iter().flat_map(wrong).map(|(item, why)| format!("| `{}` | `{}` | {} |\n", cell(&name(item)), cell(&item.file), cell(why))).collect();
     bad.extend(reports.iter().flat_map(|report| &report.misfits).map(|misfit| format!("| `{}` | `{}:{}` | {} |\n", cell(&misfit.name), cell(&misfit.file), misfit.line, cell(&misfit.why))));
     table("Does not match the installed packages", bad);
-    let open = reports.iter().flat_map(|report| &report.findings).filter(|finding| finding.check == Some(Verdict::Open) && !finding.traced.ran);
+    let open = reports.iter().flat_map(|report| &report.findings).filter(|finding| open(finding) && !finding.traced.ran);
     table("Read these first: not confirmed, and nothing ran after they were written", open.map(|finding| format!("| `{}` | `{}` | |\n", cell(&name(&finding.traced)), cell(&finding.traced.file))).collect());
-    out + "\n<sub>From the session's log, by [Byheart](https://byheart.pzza.works)</sub>\n"
+    let sessions = match reports {
+        [one] => format!("session `{}`", short(&one.session)),
+        many => format!("{} sessions", many.len()),
+    };
+    out + &format!("\n<sub>From the log of {sessions}, by [Byheart](https://byheart.pzza.works)</sub>\n")
 }
 
 fn print(report: &Report) {
@@ -278,7 +305,7 @@ fn print(report: &Report) {
     }
     section("by heart, wrong at first, fixed since", true, &missing);
     // What nobody looked up and nobody ran deserves your eyes first.
-    let open = |ran: bool| move |finding: &Finding| finding.check == Some(Verdict::Open) && finding.traced.ran == ran;
+    let open = |ran: bool| move |finding: &Finding| open(finding) && finding.traced.ran == ran;
     for (title, wanted) in [("by heart, not confirmed, and nothing ran after it was written", open(false)), ("by heart, not confirmed, and something ran after it", open(true))] {
         let rows: Vec<&Finding> = report.findings.iter().filter(|finding| !finding.mended && wanted(finding)).collect();
         if !rows.is_empty() {
@@ -287,7 +314,11 @@ fn print(report: &Report) {
         }
     }
     let holds = report.findings.iter().filter(|finding| matches!(finding.check, Some(Verdict::Holds(_)))).count();
-    println!("\n  by heart, and right: {holds}\n");
+    println!("\n  by heart, and right: {holds}");
+    match undecided(report) {
+        0 => println!(),
+        count => println!("  by heart, not decided: {count} method{} (listed by --json)\n", if count == 1 { "" } else { "s" }),
+    }
 }
 
 fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
@@ -409,6 +440,23 @@ fn gate(repo: Option<&Path>, payload: &str) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use claim::{Claim, Class};
+
+    #[test]
+    fn a_method_nobody_can_place_is_counted_not_listed() {
+        let finding = |class, text: &str| {
+            let traced = Traced { claim: Claim::of(class, text, "x"), file: "a.ts".into(), origin: Origin::Heart, ran: false };
+            Finding { traced, check: Some(Verdict::Open), mended: false }
+        };
+        let findings = vec![finding(Class::Method, "toEqual"), finding(Class::Method, "atan2"), finding(Class::Url, "https://api.example.com/v2")];
+        let report = Report { agent: "x".into(), session: "0a1b2c3d-0000-4000-8000-000000000000".into(), at: None, findings, misfits: Vec::new(), wrote: BTreeMap::new() };
+        assert_eq!(undecided(&report), 2);
+        let page = page(&[report]);
+        assert!(page.contains("api.example.com") && !page.contains("toEqual") && page.contains("3 of 3") && page.contains("2 methods could not be decided."), "{page}");
+        assert!(page.contains("From the log of session `0a1b2c3d`, by"), "{page}");
+        for id in ["rollout-2026-01-01T00-00-00-0a1b2c3d", "20260101-100000-aaaa", "019b5a10-1111-7000-8000-000000000000", "0a1b2c3d-0000-4000-8000-000000000000/main"] {
+            assert_eq!(short(id), id, "others may start like it");
+        }
+    }
 
     #[test]
     fn a_mistake_that_left_the_file_no_longer_stands() {

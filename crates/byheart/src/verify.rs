@@ -7,7 +7,7 @@ use ignore::WalkBuilder;
 use serde::Serialize;
 
 use crate::claim::{Class, Language, claims, language, package};
-use crate::exports::{Entry, entry, exporters, near, names};
+use crate::exports::{Entry, entry, exporters, for_one_runtime, near, names};
 use crate::origin::{Traced, declared, holds};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -96,11 +96,16 @@ impl Installed {
         let name = package(of).unwrap_or(of);
         let dir = self.package(Language::Script, name, &item.file)??;
         let quoted = |list: Vec<String>| list.iter().map(|item| format!("`{item}`")).collect::<Vec<_>>().join(", ");
-        let mut found = exporters(&dir, name, &item.claim.text);
+        let own = exporters(&dir, name, &item.claim.text);
+        let everywhere = |paths: &[String]| paths.iter().filter(|path| !for_one_runtime(path)).cloned().collect::<Vec<_>>();
+        let mut found = everywhere(&own);
         if found.is_empty() {
             // An adapter may have it: `hono` keeps some names in `@hono/node-server`.
+            // The one that is installed is for the runtime this project uses.
             let kin = self.kin(name, &item.file).into_iter();
-            found = kin.filter_map(|other| Some((self.package(Language::Script, &other, &item.file)??, other))).flat_map(|(dir, other)| exporters(&dir, &other, &item.claim.text)).take(2).collect();
+            let kin: Vec<String> = kin.filter_map(|other| Some((self.package(Language::Script, &other, &item.file)??, other))).flat_map(|(dir, other)| exporters(&dir, &other, &item.claim.text)).collect();
+            found = [everywhere(&kin), own, kin].into_iter().find(|paths| !paths.is_empty()).unwrap_or_default();
+            found.truncate(2);
         }
         if !found.is_empty() {
             return Some(format!("It is exported by {}", quoted(found)));
@@ -263,6 +268,27 @@ mod tests {
         assert_eq!(installed.check(&item(Class::Version, "^4.0.0", Some("hono"), "package.json")), Verdict::Holds("hono 4.6.1".into()));
         assert_eq!(installed.check(&item(Class::Version, "^3.0.0", Some("hono"), "package.json")), Verdict::Missing("hono 4.6.1 is installed".into()));
         assert_eq!(installed.check(&item(Class::Url, "https://a.dev/x", None, "src/a.ts")), Verdict::Open);
+    }
+
+    #[test]
+    fn a_hint_names_the_adapter_that_is_installed() {
+        let repo = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = repo.path().join("node_modules").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let types = "export declare function getConnInfo(): void;";
+        write("hono/package.json", r#"{"exports":{"./bun":{"types":"./bun.d.ts"},"./conninfo":{"types":"./conninfo.d.ts"}}}"#);
+        write("hono/bun.d.ts", types);
+        write("hono/conninfo.d.ts", "export interface ConnInfo {}");
+        let hint = || Installed::new(repo.path()).hint(&item(Class::Symbol, "getConnInfo", Some("hono/conninfo"), "server.ts")).unwrap();
+        assert_eq!(hint(), "It is exported by `hono/bun`", "nothing else has it");
+        write("@hono/node-server/package.json", r#"{"exports":{"./vercel":{"types":"./conninfo.d.ts"}}}"#);
+        write("@hono/node-server/conninfo.d.ts", types);
+        assert_eq!(hint(), "It is exported by `hono/bun`", "the adapter has it for one runtime too");
+        write("@hono/node-server/package.json", r#"{"exports":{"./conninfo":{"types":"./conninfo.d.ts"}}}"#);
+        assert_eq!(hint(), "It is exported by `@hono/node-server/conninfo`");
     }
 
     #[test]

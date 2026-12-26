@@ -106,12 +106,24 @@ pub fn names(file: &Path) -> Option<BTreeSet<String>> {
     Some(out)
 }
 
-/// The import paths of a package that do export `wanted`.
+/// Whether an import path is made for one runtime, as `hono/bun` is.
+pub fn for_one_runtime(path: &str) -> bool {
+    const RUNTIMES: &[&str] = &[
+        "aws-lambda", "browser", "bun", "cloudflare", "cloudflare-pages", "cloudflare-workers", "deno", "edge", "edge-light", "fastly", "lambda",
+        "lambda-edge", "netlify", "react-native", "service-worker", "vercel", "workerd",
+    ];
+    // The name of the package itself says nothing: `@acme/browser`.
+    let name = if path.starts_with('@') { 2 } else { 1 };
+    path.split('/').skip(name).any(|part| RUNTIMES.contains(&part))
+}
+
+/// The import paths of a package that do export `wanted`, those for one
+/// runtime last.
 pub fn exporters(dir: &Path, package: &str, wanted: &str) -> Vec<String> {
     let manifest = std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str::<Value>(&text).ok()).unwrap_or_default();
     let mut paths: Vec<&str> = manifest["exports"].as_object().into_iter().flat_map(|map| map.keys()).filter_map(|key| key.strip_prefix('.')).filter(|key| !key.contains('*')).collect();
     // The shortest path is the one a person would write.
-    paths.sort_by_key(|path| (path.len(), *path));
+    paths.sort_by_key(|path| (for_one_runtime(path), path.len(), *path));
     let exports = |path: &&str| matches!(entry(dir, path.trim_start_matches('/')), Entry::Types(file) if names(&file).is_some_and(|names| names.contains(wanted)));
     paths.into_iter().filter(exports).take(2).map(|path| format!("{package}{path}")).collect()
 }
@@ -165,6 +177,17 @@ mod tests {
         assert_eq!(entry(dir.path(), "limiter"), Entry::Closed);
         assert_eq!(exporters(dir.path(), "hono", "GetConnInfo"), ["hono/conninfo"]);
         assert!(exporters(dir.path(), "hono", "rateLimiter").is_empty());
+    }
+
+    #[test]
+    fn a_path_for_one_runtime_comes_last() {
+        let dir = package(&[
+            ("package.json", r#"{"exports":{"./bun":{"types":"./a.d.ts"},"./deno":{"types":"./a.d.ts"},"./helpers/address":{"types":"./a.d.ts"}}}"#),
+            ("a.d.ts", "export declare function getAddress(): void;"),
+        ]);
+        assert_eq!(exporters(dir.path(), "web", "getAddress"), ["web/helpers/address", "web/bun"]);
+        assert!(for_one_runtime("web/adapters/bun") && !for_one_runtime("bun/test"));
+        assert!(for_one_runtime("@acme/web/bun") && !for_one_runtime("@acme/browser/tracing"));
     }
 
     #[test]

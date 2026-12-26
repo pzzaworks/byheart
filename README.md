@@ -64,7 +64,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Three origins.** Every package, imported name, method and version in the written code is *read* (it appeared in a file, a search result or command output), *told* (it was in your prompt or instructions) or *by heart*.
 - **Checks the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path.
 - **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too.
-- **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first.
+- **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first. Methods that no installed package names are only counted: most of them belong to the language.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
 - **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code.
