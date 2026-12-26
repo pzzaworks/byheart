@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://byheart.pzza.works"><img src="https://byheart.pzza.works/banner.webp" alt="Byheart - 195 names agents wrote, 60 looked up and 129 by heart" width="100%" /></a>
+  <a href="https://byheart.pzza.works"><img src="https://byheart.pzza.works/banner.webp" alt="Byheart - 180 names Opus wrote, 88 looked up and 90 by heart" width="100%" /></a>
 </p>
 
 <h3 align="center">Your agent writes for the packages you have, not the ones it remembers.</h3>
@@ -46,7 +46,7 @@ $ byheart audit
   by heart, and right: 24
 ```
 
-Real output, shortened, from an [earlier experiment](https://byheart.pzza.works/research/off-book). The name exists in Hono, but not at that import path, so the server did not start.
+Real output, shortened. The name exists in Hono, but not at that import path, so the server did not start.
 
 It also catches the call that runs and does the wrong thing:
 
@@ -279,7 +279,7 @@ Every program compiled, and each one did its job against a real Redis: retries, 
 
 With packages it knows, there is less to find out: over six larger jobs with BullMQ, the AI SDK, Effect, Inngest, Vitest with MSW and the OpenAI SDK, 24 sessions without Byheart took 10.3 calls and 103 seconds on average, and 12 with it 9.0 calls and 91 seconds, at about the same cost. Full write-up: [Cold reading](https://byheart.pzza.works/research/cold-reading).
 
-The check after the edit was measured on its own. In 32 sessions of another job, by three models, 704 names were written by heart. The audit found the three wrong ones and raised no false alarm. Opus 5.6 made no such mistake there. Full write-up: [Checking the script](https://byheart.pzza.works/research/checking-the-script).
+The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote 597 names, 316 of them by heart. Byheart confirmed 315 in the installed packages, left one open and raised no false alarm. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
 
 ## When to use it
 
@@ -290,7 +290,7 @@ Use Byheart when an agent writes against internal packages or libraries that cha
 ## Documentation
 
 - [Guide](https://byheart.pzza.works/guide): every command, and the settings for each agent
-- [Off book](https://byheart.pzza.works/research/off-book), [A whisper after the edit](https://byheart.pzza.works/research/a-whisper), [Quiet mistakes](https://byheart.pzza.works/research/quiet-mistakes) and [Checking the script](https://byheart.pzza.works/research/checking-the-script): the experiments behind the results
+- [Cold reading](https://byheart.pzza.works/research/cold-reading), [Off book](https://byheart.pzza.works/research/off-book) and [Understudies](https://byheart.pzza.works/research/understudies): the experiments behind the results
 
 ## Development
 
