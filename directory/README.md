@@ -10,15 +10,15 @@ The plugin runs the `byheart` program, so install that first. On macOS or Linux:
 brew install pzzaworks/tap/byheart
 ```
 
-or, with Node.js 20 or newer, `npm install -g byheart-cli`. Then turn the plugin on.
+or, with Node.js 20 or newer, `npm install -g byheart-cli`. The npm package gets the program from its GitHub release on the first run, and checks it against a checksum. Then turn the plugin on.
 
 ## What it runs
 
-It holds one skill and no hooks. The skill tells the agent how to use `byheart look` and `byheart changed`. The [version on GitHub](https://github.com/pzzaworks/byheart#as-a-plugin) also has hooks, which check what the agent wrote.
+It holds one skill and no hooks. The skill tells the agent how to use `byheart look` and `byheart changed`.
 
 ## What it reads and keeps
 
-It reads the packages on your disk and the files of the project you work in. The plugin does not read your conversations or the logs of your sessions. There is no telemetry. Only `byheart look --fetch` goes online, when it is asked for: it downloads a package that you have not installed from npm, crates.io or PyPI. Nothing in a package is run.
+It reads the packages on your disk and the files of the project you work in. The plugin does not read your conversations or the logs of your sessions. Everything it runs stays on your machine: it uses no network, and there is no telemetry. Nothing in a package is run.
 
 ## Try it
 

@@ -12,6 +12,4 @@ description: Use before writing code against an npm package, Rust crate, Python 
 - An import path works too, such as `msw/node`, `tokio::sync`, `rich.console` or `net/http`. Where a name is in several worlds, write `npm:`, `crate:`, `py:` or `go:` before it.
 - `byheart changed <package>` shows what an upgrade changes for the names this project uses.
 
-For a package that is not installed, `byheart look --fetch <package>` downloads it into its own cache. This uses the network, so do it only when the user wants to know about such a package.
-
 If the command is not found, tell the user that this needs the program, and point to https://byheart.pzza.works/guide.
