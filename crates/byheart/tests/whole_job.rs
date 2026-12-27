@@ -109,6 +109,8 @@ fn an_agent_that_wrote_nothing_or_left_no_log_is_let_go() {
     assert_eq!(job.end(&job.repo.join("agent-none.jsonl")), "");
     let without = json!({ "hook_event_name": "SubagentStop", "cwd": job.repo, "transcript_path": job.main }).to_string();
     assert_eq!(job.run(&["gate"], &without), (String::new(), Some(0)));
+    let gone = json!({ "hook_event_name": "Stop", "cwd": job.repo, "transcript_path": job.repo.join("none.jsonl") }).to_string();
+    assert_eq!(job.run(&["gate"], &gone), (String::new(), Some(0)), "a session may keep no log");
 }
 
 #[test]

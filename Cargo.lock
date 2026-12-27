@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "byheart"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -636,7 +636,7 @@ dependencies = [
 
 [[package]]
 name = "pzzaworks-agent-sessions"
-version = "0.5.6"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "rayon",

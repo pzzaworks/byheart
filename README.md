@@ -181,7 +181,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 ## As a plugin
 
-With Byheart from Homebrew, npm or Cargo you need no marketplace: `byheart init` gives every agent on your machine the hooks and the skill. If you would rather have it as a plugin, [install](#installation) the program for Claude Code and Codex first, since the plugin runs it.
+With Byheart from Homebrew, npm or Cargo you need no marketplace: `byheart init` gives every agent on your machine the hooks and the skill. A second Claude Code or Codex account in a folder of its own is set up with that folder named, as in `CLAUDE_CONFIG_DIR=~/.claude-work byheart init`. If you would rather have it as a plugin, [install](#installation) the program for Claude Code and Codex first, since the plugin runs it.
 
 ```bash
 # Claude Code

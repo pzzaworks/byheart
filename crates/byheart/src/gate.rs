@@ -188,8 +188,8 @@ pub fn gate(given: Option<&Path>, payload: &str) -> anyhow::Result<()> {
     }
     let path = |key: &str| payload[key].as_str().map(PathBuf::from);
     let (main, helper) = (path("transcript_path"), payload["hook_event_name"] == "SubagentStop");
-    // The small agents that the program starts for itself may leave no log.
-    let Some(log) = (if helper { path("agent_transcript_path").filter(|log| log.is_file()) } else { main.clone() }) else { return Ok(()) };
+    // The small agents that the program starts for itself may leave no log, and a session can be told to keep none.
+    let Some(log) = (if helper { path("agent_transcript_path") } else { main.clone() }).filter(|log| log.is_file()) else { return Ok(()) };
     let size = std::fs::metadata(&log).map_or(0, |about| about.len());
     let session = parsed(&log)?;
     // A hook runs wherever the agent last went, which may be a folder inside

@@ -225,7 +225,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Look { package, names, fetch: true } => return fetch::look(&repo, &package, &names),
         Command::Look { package, names, fetch: false } => return look::look(&repo, &package, &names),
         Command::Changed { package, from } => return look::changed(&repo, &package, from.as_deref()),
-        Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload)?,
+        // The agent's work goes on whatever happens here.
+        Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload).unwrap_or_else(|error| eprintln!("byheart: {error:#}")),
         Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),
     }
     Ok(ExitCode::SUCCESS)
@@ -418,7 +419,7 @@ fn blame(repo: &Path, file: &Path) -> anyhow::Result<()> {
     let path = found.iter().find(|path| path.starts_with(repo)).or(found.first()).with_context(|| format!("cannot read {}", file.display()))?;
     let Ok(relative) = path.strip_prefix(repo) else { bail!("{} is outside {}", path.display(), repo.display()) };
     let relative = relative.to_string_lossy().into_owned();
-    let code = std::fs::read_to_string(path)?;
+    let code = std::fs::read_to_string(path).with_context(|| format!("cannot read {}", file.display()))?;
     let own = own_names(repo);
     let own = |name: &str| own.contains(name);
     let mut works = works(repo, &instructions(repo), &own, |_| true);
