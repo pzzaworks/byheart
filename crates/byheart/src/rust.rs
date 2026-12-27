@@ -6,6 +6,7 @@ pub mod expand;
 mod facts;
 pub mod gates;
 mod names;
+pub mod paths;
 mod print;
 mod tree;
 
@@ -19,10 +20,13 @@ use regex::Regex;
 use syn::spanned::Spanned;
 use syn::{ImplItem, Item, TraitItem, Visibility};
 
-use crate::answer::{BODY, Block, LINES, Line, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional, said, wide};
+use crate::answer::{BODY, Block, Declared, LINES, Line, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional, said, wide};
 use crate::cargo::{Answer, Choice, Switch, plainly, projects};
+use crate::changed::{Said, Told, Version};
+use crate::claim::Language;
 use crate::guides::{self, Document};
 use crate::show::{Measure, SENTENCE};
+use crate::usage::Usage;
 use facts::{Place, declared, named};
 use gates::Cfg;
 use names::{Route, Target};
@@ -102,6 +106,21 @@ pub fn open(folder: &Path, asked: &str) -> anyhow::Result<Found> {
     Ok(away.map_or(Found::No(known), Found::Away))
 }
 
+/// A crate as the project has it, and the same in an older version. The second
+/// is missing where that was never downloaded.
+pub fn both(folder: &Path, asked: &str, version: &str) -> anyhow::Result<Option<(Reader, Option<Reader>)>> {
+    let open = |older: bool| -> anyhow::Result<Option<Reader>> {
+        for project in projects(folder, 3) {
+            let Answer::Here(choice) = project.find(asked) else { continue };
+            let Some(choice) = (if older { project.instead(choice, version) } else { Some(choice) }) else { return Ok(None) };
+            return Reader::open(World::new(project, choice), Vec::new()).map(Some);
+        }
+        Ok(None)
+    };
+    let Some(new) = open(false)? else { return Ok(None) };
+    Ok(Some((new, open(true)?)))
+}
+
 /// Whether a crate is here, and then whether the project asks for it itself.
 pub fn asks(folder: &Path, asked: &str) -> Option<bool> {
     projects(folder, 2).find_map(|project| if let Answer::Here(choice) = project.find(asked.split("::").next().unwrap_or(asked)) { Some(choice.own || project.asker(&choice).is_some()) } else { None })
@@ -111,6 +130,60 @@ pub fn asks(folder: &Path, asked: &str) -> Option<bool> {
 pub fn versions(folder: &Path) -> BTreeMap<String, String> {
     projects(folder, 2).next().map(|project| project.asked()).unwrap_or_default()
 }
+
+impl Version for Reader {
+    fn number(&self) -> String {
+        self.world.choice.package.version.clone()
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.world.choice.package.dir.clone()
+    }
+
+    fn told(&mut self, want: &str) -> Told {
+        let parts: Vec<String> = want.split("::").map(str::to_owned).collect();
+        let mut shown = self.item(want, &parts).map(|hit| hit.shown).unwrap_or_default();
+        let mut holder = None;
+        if shown.is_empty()
+            && let Some((last, owner)) = parts.split_last()
+        {
+            for route in self.ending(owner) {
+                let Target::Entry(at, place) = route.reach.target else { continue };
+                holder = holder.or(Some((at, place)));
+                shown = self.members((at, place), last, true);
+                if !shown.is_empty() {
+                    break;
+                }
+            }
+        }
+        if shown.is_empty() {
+            let last = parts.last().map_or("", String::as_str);
+            let krate = self.world.get(self.root);
+            let whole = (krate.generated.is_empty() || !krate.package.may_write(last)) && krate.unread.is_empty();
+            return match holder {
+                Some(of) if whole && self.world.gaps(of, true).is_empty() && self.world.lent(of, last) == (None, Vec::new()) => Told::Gone(close(&self.member_names(of, 0), last)),
+                None if whole && !krate.closed.iter().any(|call| facts::stands(&call.mac.tokens, last)) => {
+                    let names: BTreeSet<String> = self.routes.iter().filter(|route| !route.reach.hidden).filter_map(|route| route.path.last().cloned()).collect();
+                    // The way to it may lead through a crate that is not here.
+                    if parts.len() > 1 { Told::Unsure } else { Told::Gone(close(&names, last)) }
+                }
+                _ => Told::Unsure,
+            };
+        }
+        // It comes from a crate that is not here in the version it needs.
+        if shown.iter().any(|one| one.block.lines.first().is_some_and(|line| line.text.starts_with("use ") || line.text.starts_with("pub use "))) {
+            return Told::Unsure;
+        }
+        let outdated = shown.iter().flat_map(|one| one.before.iter().cloned().chain(one.block.lines.iter().take(1).filter_map(|line| line.note.clone()))).find_map(|line| line.trim_start_matches("// ").strip_prefix("deprecated").map(|rest| format!("deprecated{rest}")));
+        let types: Vec<(usize, Place)> = shown.iter().flat_map(|one| one.types.clone()).collect();
+        let told: HashSet<Place> = shown.iter().filter_map(|one| one.place).collect();
+        let behind = self.behind(types, &told).into_iter().filter(|(rank, _)| *rank < 2).map(|(_, place)| self.declare(place, true).block).map(|block| (block.name.clone(), block.lines(FULL, None))).collect();
+        Told::Said(Said { own: shown.iter().map(|one| one.block.lines(FULL, None)).collect(), behind, outdated })
+    }
+}
+
+/// All of a declaration.
+const FULL: Measure = Measure { docs: SENTENCE, lines: usize::MAX, wide: 100_000 };
 
 fn unwritten(path: &[String]) -> String {
     path.join("::")
@@ -218,13 +291,18 @@ impl Reader {
             out.push_str(&format!("Also locked, for other crates: {}\n", choice.others.join(", ")));
         }
         let krate = self.world.get(self.root);
-        if krate.generated {
+        if !krate.generated.is_empty() {
             out.push_str("Its build script writes a part of it, which is not in here\n");
         }
         if !krate.unread.is_empty() {
             out.push_str(&format!("Could not be parsed: {}\n", krate.unread.iter().map(|path| self.shown(path)).collect::<Vec<_>>().join(", ")));
         }
         out
+    }
+
+    /// Where the project uses this crate.
+    pub fn usage(&self) -> Usage {
+        Usage::of(&self.world.project.root, Language::Rust, &self.called)
     }
 
     /// Says so when the code that one stands in cannot use the crate yet.
@@ -1087,7 +1165,7 @@ impl Reader {
         if !own.is_empty() {
             return Hit { head: format!("## {want}: declared in {name}, but code outside cannot use it{near}"), shown: own, missing: false };
         }
-        let made = if krate.generated { ". It may be in the part that its build script writes" } else { "" };
+        let made = if !krate.generated.is_empty() && krate.package.may_write(&last) { ". It may be in the part that its build script writes" } else { "" };
         let calls: BTreeSet<String> = krate.closed.iter().filter(|call| facts::stands(&call.mac.tokens, &last)).map(|call| format!("{}!", tidy(&call.mac.path))).collect();
         if !calls.is_empty() {
             let calls: Vec<String> = calls.into_iter().collect();
@@ -1151,7 +1229,7 @@ impl Reader {
         }
         let documents = self.documents(&files);
         let guides = guides::sections(&documents, &[names, titles.as_slice()].concat(), |path| self.shown(path));
-        (fit(head, &self.called, pieces, &guides, &[("examples from its docs", samples), ("how it is written", bodies)], ENOUGH), any)
+        (fit(head, &self.called, pieces, &guides, &[("how this project uses it", self.usage().shown(names)), ("examples from its docs", samples), ("how it is written", bodies)], ENOUGH), any)
     }
 
     /// The types behind the asked ones, each once and those that matter first,
@@ -1254,7 +1332,7 @@ impl Reader {
         let all = module.is_none();
         let (path, at) = module.unwrap_or_else(|| (vec![self.called.clone()], (self.root, 0)));
         let source = self.world.get(at.0);
-        let mut head = head.to_owned();
+        let mut head = head.to_owned() + &self.usage().names().unwrap_or_default();
         if let Some(about) = said(&docs(&self.world, &source.package, &source.modules[at.1].attrs), 600) {
             head.push_str(&format!("// {about}\n"));
         }

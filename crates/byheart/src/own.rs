@@ -35,6 +35,7 @@ pub fn owns(repo: &Path, language: Language, name: &str, file: &str) -> bool {
             here.with_extension("py").is_file() || inside.any(|path| path.extension().is_some_and(|end| end == "py") || path.join("__init__.py").is_file())
         }),
         Language::Rust => {
+            let name = name.split("::").next().unwrap_or(name);
             // A test module names the file beside it without its `mod`.
             let module = |dir: PathBuf| dir.join(name).with_extension("rs").is_file() || dir.join(name).join("mod.rs").is_file();
             above(repo, file).any(|dir| module(dir.join("src")) || std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|manifest| crate_of(&manifest, name)) || module(dir))

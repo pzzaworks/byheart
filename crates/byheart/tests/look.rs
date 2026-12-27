@@ -1,8 +1,12 @@
 //! `byheart look`: what an installed package declares, in one answer.
 
 mod common;
+#[path = "look/changed.rs"]
+mod changed;
 #[path = "look/crates.rs"]
 mod crates;
+#[path = "look/usage.rs"]
+mod usage;
 
 use std::path::{Path, PathBuf};
 

@@ -173,7 +173,7 @@ impl World {
     }
 
     /// What a module takes everything from, what works here first.
-    fn globs(&self, at: At) -> Rc<Vec<(Seen, Reach)>> {
+    pub(super) fn globs(&self, at: At) -> Rc<Vec<(Seen, Reach)>> {
         if let Some(known) = self.names.globs.borrow().get(&at) {
             return known.clone().unwrap_or_default();
         }
@@ -242,7 +242,7 @@ impl World {
         if around { Seen::Here } else { Seen::Inside }
     }
 
-    fn variant(&self, target: &Target, name: &str) -> Vec<Reach> {
+    pub(super) fn variant(&self, target: &Target, name: &str) -> Vec<Reach> {
         let Target::Entry(at, place) = target else { return Vec::new() };
         let has = self.entry(*at, *place, |entry| matches!(&entry.node, Node::Item(item) if matches!(&**item, Item::Enum(item) if item.variants.iter().any(|variant| variant.ident == name))));
         if has { vec![Reach { target: Target::Variant(*at, *place, name.to_owned()), gates: Vec::new(), hidden: false, attrs: None }] } else { Vec::new() }

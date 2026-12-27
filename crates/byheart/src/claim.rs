@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Plain, Tags, read};
+use crate::paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,7 +94,6 @@ static FROM: LazyLock<Regex> = LazyLock::new(|| {
 static LOADED: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"(?:\{([^{}]*)\}\s*=\s*(?:await\s+)?)?\b(?:import\s*\(?|require\s*\()\s*["']([^"'\s]+)["']"#)
 });
-static RUST_USE: LazyLock<Regex> = LazyLock::new(|| regex(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::)?([a-z_]\w*)((?:::[^;]*)?);"));
 static PYTHON_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"(?m)^[ \t]*(?:from[ \t]+([A-Za-z_]\w*)[\w.]*[ \t]+import[ \t]+(?:\(([^)]*)\)|((?:[^\n(;\\]|\\\r?\n)+))|import[ \t]+([^\n;]+))")
 });
@@ -197,10 +197,22 @@ pub fn placed(path: &str, code: &str) -> Vec<(Claim, usize)> {
     found(path, code).into_iter().map(|(claim, at)| (claim, ends.partition_point(|end| *end < at) + 1)).collect()
 }
 
-/// Claims, each with the place it stands at.
-type Found = Vec<(Claim, usize)>;
+/// The paths into crates that Rust code writes without a `use`, with their
+/// lines. The first word of one may also be something that this file cannot
+/// show, so only a crate that is there says anything about it.
+pub fn inline(path: &str, code: &str) -> Vec<(Claim, usize)> {
+    if language(path) != Some(Language::Rust) {
+        return Vec::new();
+    }
+    let line = |at: usize| code[..at].matches('\n').count() + 1;
+    let paths = paths::inline(&read(code, Language::Rust, Tags::of(path))).into_iter();
+    paths.filter(|one| !RUST_OWN.contains(&one.path[0].as_str())).filter_map(|one| one.path.split_last().map(|(last, before)| (Claim::of(Class::Symbol, last, &before.join("::")), line(one.at)))).collect()
+}
 
-fn found(path: &str, code: &str) -> Found {
+/// Claims, each with the place it stands at.
+pub type Found = Vec<(Claim, usize)>;
+
+pub fn found(path: &str, code: &str) -> Found {
     let mut out = Vec::new();
     let Some(language) = language(path) else { return out };
     // What a test works on is not there to be opened.
@@ -266,27 +278,20 @@ fn items(list: &str, start: usize) -> impl Iterator<Item = (&str, usize)> {
 }
 
 fn rust(plain: &Plain, out: &mut Found) {
-    let code = plain.code.as_str();
-    // `mod x;` makes `use x::...` the project's own.
-    let mut own: Vec<&str> = code.lines().filter_map(|line| line.trim().trim_start_matches("pub ").strip_prefix("mod ")).map(|name| name.trim_end_matches([';', '{', ' '])).collect();
-    let uses: Vec<_> = imports(&RUST_USE, plain).filter_map(|hit| Some((hit.get(1)?, hit.get(2)?))).collect();
-    // So does `use std::fs;` for `use fs::File;`.
-    own.extend(uses.iter().flat_map(|(_, path)| path.as_str().split([',', '{', '}'])).filter_map(|item| WORD.find_iter(item).last()).map(|word| word.as_str()));
-    for (name, path) in uses {
-        if RUST_OWN.contains(&name.as_str()) || own.contains(&name.as_str()) {
+    // `mod x;` makes `use x::...` the project's own, and so does `use std::fs;`
+    // for `use fs::File;`.
+    let own = paths::own(plain);
+    for one in paths::used(plain) {
+        let Some((last, before)) = one.path.split_last() else { continue };
+        let name = &one.path[0];
+        if RUST_OWN.contains(&name.as_str()) || !name.starts_with(|char: char| char.is_ascii_lowercase() || char == '_') || own.contains(name) {
             continue;
         }
-        out.push((Claim::new(Class::Package, name.as_str()), name.start()));
-        let mut skip = false;
-        for word in WORD.find_iter(path.as_str()) {
-            // `x as y`: y is the project's own word.
-            if word.as_str() == "as" || skip {
-                skip = word.as_str() == "as";
-                continue;
-            }
-            if word.as_str() != "self" {
-                out.push((Claim::of(Class::Symbol, word.as_str(), name.as_str()), path.start() + word.start()));
-            }
+        if !out.iter().any(|(claim, at)| claim.class == Class::Package && *at == one.from) {
+            out.push((Claim::new(Class::Package, name), one.from));
+        }
+        if !before.is_empty() {
+            out.push((Claim::of(Class::Symbol, last, &before.join("::")), one.at));
         }
     }
 }
@@ -470,7 +475,7 @@ mod tests {
     #[test]
     fn rust_paths_and_own_modules() {
         let code = "mod shell;\nuse shell::parse;\nuse std::{io::Read, fs};\nuse fs::File;\nuse proc_macro::TokenStream;\nuse tokio::{fs, sync::Mutex as Lock};\n";
-        assert_eq!(read("a.rs", code), ["Package tokio", "Symbol tokio:Mutex", "Symbol tokio:fs", "Symbol tokio:sync"]);
+        assert_eq!(read("a.rs", code), ["Package tokio", "Symbol tokio::sync:Mutex", "Symbol tokio:fs"]);
     }
 
     #[test]

@@ -137,7 +137,11 @@ impl<'a> Now<'a> {
 
 /// Whether an installed package tells for sure what this import can name.
 pub fn sure(item: &Traced) -> bool {
-    matches!(item.claim.class, Class::Symbol | Class::Entry) && language(&item.file) == Some(Language::Script)
+    match language(&item.file) {
+        Some(Language::Script) => matches!(item.claim.class, Class::Symbol | Class::Entry),
+        Some(Language::Rust) => item.claim.class == Class::Symbol,
+        _ => false,
+    }
 }
 
 /// Checks one claim in every file it was written to. A mistake that still

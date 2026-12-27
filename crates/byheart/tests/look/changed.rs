@@ -1,0 +1,195 @@
+//! What a new version of a package changes for the names that a project uses.
+
+use std::process::Command;
+
+use super::common::{byheart, write};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Desk {
+    home: TempDir,
+    repo: TempDir,
+}
+
+const OLD: &str = r#"/** Sends it. */
+export declare function send(to: string, options?: Options): Job;
+export declare function stop(): void;
+export declare function plain(a: string): string;
+export declare function later(a: string): string;
+export interface Options { retries?: number; repeat?: string; other?: string }
+export declare class Job { constructor(name: string); remove(): void; wait(): string; }
+"#;
+const NEW: &str = r#"/** Sends it. */
+export declare function send(to: string, options?: Options): Promise<Job>;
+export declare function plain<T>(a: string, more?: T): string;
+/** @deprecated Use `plain` instead. */
+export declare function later(a: string): string;
+export interface Options { retries?: string; other?: number; }
+export declare class Job { constructor(name: string, id: number); wait(): string; }
+"#;
+const CODE: &str = r#"import { send, stop, plain, later, never, Job } from "post";
+stop();
+send("a", { retries: 3 });
+plain("a"); later("b"); never();
+const job = new Job("a");
+job.remove();
+job.wait();
+"#;
+
+impl Desk {
+    /// A project on the new version, with the old one beside it.
+    fn web() -> Self {
+        let desk = Self { home: tempfile::tempdir().unwrap(), repo: tempfile::tempdir().unwrap() };
+        desk.file("package.json", r#"{ "dependencies": { "post": "^2.0.0" } }"#);
+        desk.package("node_modules/post", "2.0.0", NEW);
+        desk.package("node_modules/.pnpm/post@1.4.0/node_modules/post", "1.4.0", OLD);
+        desk.file("lib/send.ts", CODE);
+        desk
+    }
+
+    fn file(&self, path: &str, text: &str) {
+        write(self.repo.path(), path, text);
+    }
+
+    fn package(&self, dir: &str, version: &str, types: &str) {
+        self.file(&format!("{dir}/package.json"), &format!(r#"{{ "name": "post", "version": "{version}", "types": "index.d.ts" }}"#));
+        self.file(&format!("{dir}/index.d.ts"), types);
+    }
+
+    fn git(&self, args: &[&str]) {
+        let who = ["-c", "user.name=dev", "-c", "user.email=dev@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        assert!(Command::new("git").args(who).args(args).current_dir(self.repo.path()).env("HOME", self.home.path()).output().unwrap().status.success(), "{args:?}");
+    }
+
+    fn changed(&self, args: &[&str]) -> (i32, String) {
+        let out = byheart(self.home.path(), &self.repo.path().canonicalize().unwrap(), &[&["changed"], args].concat(), "");
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap())
+    }
+}
+
+#[track_caller]
+fn has(text: &str, wanted: &[&str]) {
+    for want in wanted {
+        assert!(text.contains(want), "no `{want}` in:\n{text}");
+    }
+}
+
+/// What stands under a title.
+fn under<'a>(text: &'a str, title: &str) -> &'a str {
+    text.split_once(&format!("\n{title}:\n")).unwrap_or_else(|| panic!("no {title} in:\n{text}")).1.split("\n\n").next().unwrap()
+}
+
+#[test]
+fn only_what_this_project_uses_is_compared() {
+    let desk = Desk::web();
+    desk.file("node_modules/post/CHANGELOG.md", "# Changelog\n\n## 2.0.0\n\n### Breaking\n\n- Something about the server\n- `stop` was removed, close the process\n\n### Fixes\n\n- A colour\n\n## 1.4.0\n\n- Removed `old`\n");
+    let (code, text) = desk.changed(&["post", "--from", "1.4.0"]);
+    assert_eq!(code, 1, "{text}");
+    has(&text, &["post 1.4.0 -> 2.0.0"]);
+    let gone = under(&text, "Gone");
+    has(gone, &["- stop, used in lib/send.ts:2", "- Job.remove, used in lib/send.ts:6"]);
+    let changed = under(&text, "Changed");
+    has(changed, &["- send, used in lib/send.ts:3", "before: function send(to: string, options?: Options): Job", "now:    function send(to: string, options?: Options): Promise<Job>", "- Job, used in lib/send.ts:5", "now:    constructor(name: string, id: number)"]);
+    assert!(!changed.contains("plain"), "{text}");
+    // `other` changed as well, but nobody gives it here.
+    let behind = under(&text, "Changed in what they take and give, and named in this code");
+    has(behind, &["- Options, behind send", "`retries`\n  before: retries?: number\n  now:    retries?: string"]);
+    assert!(!behind.contains("other"), "{text}");
+    has(under(&text, "Deprecated since"), &["- later, used in lib/send.ts:4: Use `plain` instead."]);
+    has(&text, &["Declared as before: Job.wait, plain", "In neither version, so this code was wrong before: never, used in lib/send.ts:4", "but not seen in this code: Options (other, repeat)"]);
+    has(&text, &["- 2.0.0: `stop` was removed, close the process\n- 2.0.0: Something about the server\n"]);
+    assert!(!text.contains("colour") && !text.contains("`old`"), "{text}");
+}
+
+#[test]
+fn the_version_before_comes_from_the_history_of_the_lock_file() {
+    let desk = Desk::web();
+    let lock = |version: &str| format!(r#"{{ "lockfileVersion": 3, "packages": {{ "node_modules/post": {{ "version": "{version}" }} }} }}"#);
+    desk.git(&["init", "-q"]);
+    for version in ["1.3.0", "1.4.0"] {
+        desk.file("package-lock.json", &lock(version));
+        desk.git(&["add", "package-lock.json"]);
+        desk.git(&["commit", "-q", "-m", version]);
+    }
+    desk.file("package-lock.json", &lock("2.0.0"));
+    has(&desk.changed(&["post"]).1, &["post 1.4.0 -> 2.0.0", "- stop, used in"]);
+    desk.git(&["commit", "-q", "-am", "2.0.0"]);
+    has(&desk.changed(&["post"]).1, &["post 1.4.0 -> 2.0.0", "- stop, used in"]);
+}
+
+#[test]
+fn the_same_is_said_to_be_the_same() {
+    let desk = Desk::web();
+    desk.package("node_modules/post", "2.0.0", OLD);
+    desk.file("lib/send.ts", "import { send } from 'post';\nsend('a');\n");
+    let (code, text) = desk.changed(&["post", "--from", "1.4.0"]);
+    assert_eq!(code, 0, "{text}");
+    has(&text, &["Declared as before: send"]);
+}
+
+#[test]
+fn what_cannot_be_compared_says_why() {
+    let desk = Desk::web();
+    let (code, text) = desk.changed(&["post", "--from", "1.0.0"]);
+    assert_eq!(code, 2, "{text}");
+    has(&text, &["npm cache add post@1.0.0"]);
+    let (code, text) = desk.changed(&["other", "--from", "1.0.0"]);
+    assert_eq!(code, 2, "{text}");
+    let (code, text) = desk.changed(&["post"]);
+    assert_eq!(code, 2, "{text}");
+    has(&text, &["--from"]);
+}
+
+#[test]
+fn crates_are_compared_too() {
+    let desk = Desk { home: tempfile::tempdir().unwrap(), repo: tempfile::tempdir().unwrap() };
+    let krate = |version: &str, code: &str| {
+        let dir = format!(".cargo/registry/src/index/post-{version}");
+        write(desk.home.path(), &format!("{dir}/Cargo.toml"), &format!("[package]\nname = \"post\"\nversion = \"{version}\"\nedition = \"2021\"\n"));
+        write(desk.home.path(), &format!("{dir}/src/lib.rs"), code);
+    };
+    krate("1.0.0", "pub trait Send { fn go(&self) -> u8; fn far(&self) -> u8; }\npub fn stop() {}\npub struct Job;\nimpl Job { pub fn new(name: &str) -> Self { Job } pub fn same(&self) {} }\n");
+    krate("2.0.0", "pub trait Send { fn go(&self) -> u16; fn far(&self) -> u16; }\npub struct Job;\nimpl Job { pub fn new(name: &str, last: bool) -> Self { Job } pub fn same(&self) {} }\n");
+    desk.file("Cargo.toml", "[package]\nname = \"yard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\npost = \"2\"\n");
+    desk.file("Cargo.lock", "version = 4\n\n[[package]]\nname = \"post\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.com/index\"\n\n[[package]]\nname = \"yard\"\nversion = \"0.1.0\"\ndependencies = [\n \"post\",\n]\n");
+    desk.file("src/main.rs", "use post::{Job, Send};\nfn main() {\n    let job = Job::new(\"a\");\n    job.same();\n    post::stop();\n    other().go();\n}\n");
+    let (code, text) = desk.changed(&["post", "--from", "1.0.0"]);
+    assert_eq!(code, 1, "{text}");
+    has(under(&text, "Gone"), &["- stop, used in src/main.rs:5"]);
+    let changed = under(&text, "Changed");
+    has(changed, &["- Job::new, used in src/main.rs:3", "now:    fn new(name: &str, last: bool) -> Self", "- Send, used in src/main.rs:1", "`go`"]);
+    assert!(!changed.contains("`far`"), "{text}");
+    has(&text, &["but not seen in this code: Send (far)"]);
+}
+
+/// What the agent hears right after it ran a command.
+fn heard(desk: &Desk, session: &str, command: &str) -> String {
+    let repo = desk.repo.path().canonicalize().unwrap();
+    let payload = json!({ "hook_event_name": "PostToolUse", "session_id": session, "cwd": repo, "tool_name": "Bash", "tool_input": { "command": command }, "tool_response": { "stdout": "ok" } });
+    let answer: Value = serde_json::from_slice(&byheart(desk.home.path(), &repo, &["nudge", "--agent", "claude"], &payload.to_string()).stdout).unwrap_or_default();
+    answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn an_agent_hears_of_an_upgrade_once_and_only_if_it_matters() {
+    let desk = Desk::web();
+    let lock = |version: &str| format!(r#"{{ "lockfileVersion": 3, "packages": {{ "node_modules/post": {{ "version": "{version}" }} }} }}"#);
+    desk.git(&["init", "-q"]);
+    desk.file("package-lock.json", &lock("1.4.0"));
+    desk.git(&["add", "package-lock.json"]);
+    desk.git(&["commit", "-q", "-m", "one"]);
+    assert_eq!(heard(&desk, "a", "npm install"), "", "nothing moved");
+    desk.file("package-lock.json", &lock("2.0.0"));
+    assert_eq!(heard(&desk, "a", "ls"), "");
+    has(&heard(&desk, "a", "npm install post@2"), &["post 1.4.0 -> 2.0.0", "- stop, used in lib/send.ts:2"]);
+    assert_eq!(heard(&desk, "a", "npm install"), "", "it was told already");
+    has(&heard(&desk, "b", "npm install"), &["- stop, used in lib/send.ts:2"]);
+    // Code that uses none of what changed has nothing to hear.
+    desk.file("lib/send.ts", "import { plain } from 'post';\nplain('a');\n");
+    assert_eq!(heard(&desk, "c", "npm install"), "");
+    // The old version may be gone, and then it can still be fetched.
+    desk.file("package-lock.json", &lock("3.0.0"));
+    desk.git(&["commit", "-q", "-am", "three"]);
+    desk.file("package-lock.json", &lock("2.0.0"));
+    has(&heard(&desk, "d", "npm install"), &["`byheart changed post --from 3.0.0`"]);
+}

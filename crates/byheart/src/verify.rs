@@ -10,11 +10,13 @@ use regex::Regex;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
+use crate::changed::mention;
 use crate::cargo::{Dep, Lock, deps, manifest, plainly, registry};
 use crate::claim::{Class, Language, claims, language, package};
 use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, left_out, names, near, plain};
 use crate::origin::{Traced, declared, holds};
 use crate::own::above;
+use crate::rust::paths::{End, Paths, paths};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", content = "detail", rename_all = "lowercase")]
@@ -30,17 +32,22 @@ pub enum Verdict {
 // Enough for the largest type packages, small enough to stay instant.
 const MAX_FILES: usize = 4000;
 
+/// A crate that was looked for, if it can be read.
+type Known = Option<Rc<Paths>>;
+
 pub struct Installed {
     repo: PathBuf,
     /// What each Cargo.lock names, by the folder it stands in.
     locks: RefCell<HashMap<PathBuf, Rc<Lock>>>,
     text: HashMap<PathBuf, Vec<String>>,
     listed: HashMap<(PathBuf, String), Option<BTreeSet<String>>>,
+    /// The crates that code in a folder names.
+    crates: RefCell<HashMap<(PathBuf, String), Known>>,
 }
 
 impl Installed {
     pub fn new(repo: &Path) -> Self {
-        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new() }
+        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new(), crates: RefCell::default() }
     }
 
     /// The verdict on one claim, seen from the file that makes it.
@@ -82,6 +89,9 @@ impl Installed {
             }
             Class::Symbol => {
                 let Some(of) = claim.of.as_deref() else { return Verdict::Open };
+                if language == Language::Rust {
+                    return self.path(item, of);
+                }
                 let name = if language == Language::Script { package(of).unwrap_or(of) } else { of };
                 let dirs = self.dirs(language, name, &item.file);
                 if language != Language::Script {
@@ -123,6 +133,34 @@ impl Installed {
         }
     }
 
+    /// Follows a Rust path through its crate, as the compiler would.
+    fn path(&self, item: &Traced, of: &str) -> Verdict {
+        let Some((krate, path)) = self.route(item, of) else { return Verdict::Open };
+        match krate.end(&path) {
+            End::Open(features) if features.is_empty() => Verdict::Holds(label(&krate.dir())),
+            // Such code may only be there while the feature is on.
+            End::Open(_) if std::fs::read_to_string(self.repo.join(&item.file)).is_ok_and(|code| code.contains("feature =")) => Verdict::Open,
+            End::Open(features) => {
+                let list = features.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+                Verdict::Missing(format!("needs the feature {list} of {}, which is not on in Cargo.toml", krate.name()))
+            }
+            End::Closed { at, private } => {
+                let path = [&[of.split("::").next().unwrap_or(of).to_owned()], &path[..=at]].concat().join("::");
+                Verdict::Missing(if private { format!("`{path}` is private in {}", krate.name()) } else { format!("{} has no `{path}`", krate.name()) })
+            }
+            End::Unsure => Verdict::Open,
+        }
+    }
+
+    /// The crate that a Rust name leads into, and the way inside.
+    fn route(&self, item: &Traced, of: &str) -> Option<(Rc<Paths>, Vec<String>)> {
+        let mut parts = of.split("::");
+        let name = parts.next()?;
+        let folder = self.repo.join(&item.file).parent()?.to_path_buf();
+        let krate = self.crates.borrow_mut().entry((folder, name.to_owned())).or_insert_with_key(|(folder, name)| paths(folder, name).map(Rc::new)).clone()?;
+        Some((krate, parts.map(str::to_owned).chain([item.claim.text.clone()]).collect()))
+    }
+
     /// Whether a package that this file imports mentions the name.
     pub fn has(&mut self, name: &str, file: &str, code: &str) -> bool {
         let Some(language) = language(file) else { return false };
@@ -133,6 +171,11 @@ impl Installed {
 
     /// Where a name that is not exported really is, or what it may be called.
     pub fn hint(&self, item: &Traced) -> Option<String> {
+        if let (Class::Symbol, Some(of), Some(Language::Rust)) = (item.claim.class, item.claim.of.as_deref(), language(&item.file)) {
+            let (krate, path) = self.route(item, of)?;
+            let End::Closed { at, .. } = krate.end(&path) else { return None };
+            return krate.hint(of.split("::").next()?, &path, at).or_else(|| mention(&krate.dir(), &path[at]).map(|line| format!("Its changelog says: {line}")));
+        }
         let of = item.claim.of.as_deref().filter(|_| matches!(item.claim.class, Class::Symbol | Class::Entry) && language(&item.file) == Some(Language::Script))?;
         let name = package(of).unwrap_or(of);
         let dir = self.package(Language::Script, name, &item.file)??;
@@ -163,7 +206,7 @@ impl Installed {
         }
         let Entry::Types(file) = entry(&dir, of[name.len()..].trim_start_matches('/')) else { return None };
         let close = near(&names(&file, of)?, &item.claim.text);
-        (!close.is_empty()).then(|| format!("{of} has {}", quoted(close)))
+        if close.is_empty() { mention(&dir, &item.claim.text).map(|line| format!("Its changelog says: {line}")) } else { Some(format!("{of} has {}", quoted(close))) }
     }
 
     /// Whether the file loads this path when it runs, not only its types.

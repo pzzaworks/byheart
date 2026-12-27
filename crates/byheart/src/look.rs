@@ -5,20 +5,23 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::answer::{BODY, Declared, LINES, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional};
-use crate::claim::package;
+use crate::changed::{self, Said, Told, Version};
+use crate::claim::{Language, package};
 use crate::declare::{Code, Kind, Sort};
 use crate::exports::{Entry, entry, for_one_runtime, left_out, manifest, near, plain, target};
 use crate::guides;
 use crate::library::{Found, Library, Role, Space, declares, distinct};
+use crate::older;
 use crate::origin::holds;
 use crate::own::above;
 use crate::rust;
 use crate::show::{Measure, SENTENCE, about, beside, body, defines, lines};
+use crate::usage::Usage;
 
 /// Some agents go on to read the source of a package from top to bottom to be sure.
 const ENOUGH: &str = "\n// Read from the installed package just now; the .d.ts files say no more about these names. This is enough to write the code, so write it. Open the source for one question that is still open, not to confirm this.\n";
@@ -102,6 +105,41 @@ fn lists(dir: &Path, name: Option<&str>) -> bool {
     ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().filter_map(|key| own[key].as_object()).any(|map| name.map_or(!map.is_empty(), |name| map.contains_key(name)))
 }
 
+/// What came of an upgrade, as text, and whether something changed.
+pub fn upgrade(folder: &Path, asked: &str, from: Option<&str>, most: usize) -> anyhow::Result<(String, bool)> {
+    let name = asked.strip_prefix("npm:").or(asked.strip_prefix("crate:")).unwrap_or(asked);
+    let earlier = |now: &str, npm: bool| match from {
+        Some(from) => Ok(from.to_owned()),
+        None => older::before(folder, name, now, npm).with_context(|| format!("the lock file in Git has no other version of {name} than {now}. Name one: byheart changed {asked} --from <version>")),
+    };
+    let top = if asked.starts_with("crate:") || package(name) != Some(name) { None } else { homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()) };
+    if let Some(top) = top {
+        let mut new = Installed::open(&top, name, name)?;
+        let from = earlier(&new.number(), true)?;
+        let kept = older::kept(&top, name, &from).with_context(|| format!("{name} {from} is no longer on this machine. `npm cache add {name}@{from}` gets it without changing the project"))?;
+        let mut old = Installed::open(&kept.top, name, name)?;
+        let used = new.usage().used(Language::Script);
+        let shown = |path: &Path| path.strip_prefix(&top).unwrap_or(path).display().to_string();
+        return Ok(changed::report(name, &mut old, &mut new, &used, shown, most));
+    }
+    let now = rust::versions(folder);
+    let from = match now.get(name) {
+        Some(now) => earlier(now, false)?,
+        None => bail!("{name} is not a package that this project asks for"),
+    };
+    let Some((mut new, old)) = rust::both(folder, name, &from)? else { bail!("{name} is not installed here") };
+    let mut old = old.with_context(|| format!("{name} {from} was not downloaded, or is no longer on this machine"))?;
+    let used = new.usage().used(Language::Rust);
+    Ok(changed::report(name, &mut old, &mut new, &used, |path| path.display().to_string(), most))
+}
+
+/// The command for it.
+pub fn changed(folder: &Path, asked: &str, from: Option<&str>) -> anyhow::Result<ExitCode> {
+    let (text, any) = upgrade(folder, asked, from, changed::MOST)?;
+    print!("{text}");
+    Ok(if any { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
 /// What an npm package has. It goes to standard output.
 fn look_at(folder: &Path, top: &Path, name: &str, path: &str, wanted: &[String], note: &str) -> anyhow::Result<ExitCode> {
     let mut installed = Installed::open(top, name, path)?;
@@ -128,6 +166,7 @@ fn look_at(folder: &Path, top: &Path, name: &str, path: &str, wanted: &[String],
         return Ok(installed.untyped(&head, sub, &names));
     }
     if names.is_empty() {
+        head.push_str(&installed.usage().names().unwrap_or_default());
         print!("{}", installed.overview(&head, path));
         return Ok(ExitCode::SUCCESS);
     }
@@ -233,6 +272,18 @@ impl Installed {
         format!("{} {}{}\n", self.name, version(&self.manifest), if about.is_empty() { String::new() } else { format!("  ({})", about.join("; ")) })
     }
 
+    /// Whether everything that a class or an interface is made from was found.
+    fn based(&mut self, found: &Found) -> bool {
+        let space = found.space().clone();
+        let bases: Vec<_> = Library::mentions(found).into_iter().filter(|mention| mention.role == Role::Part && found.item().is_some_and(|item| mention.at < item.body.start)).collect();
+        bases.iter().all(|base| !self.library.resolve(&space, &base.path).is_empty())
+    }
+
+    /// Where the project uses this package.
+    fn usage(&self) -> Usage {
+        Usage::of(&self.top, Language::Script, &self.name)
+    }
+
     /// Says that there are no types, and where the code begins.
     fn untyped(&mut self, head: &str, sub: &str, names: &[String]) -> ExitCode {
         let name = self.name.clone();
@@ -251,6 +302,11 @@ impl Installed {
             } else {
                 println!("## {want}: no line there defines it");
             }
+        }
+        // Without types, what works here already says the most.
+        let used = self.usage().shown(names).concat();
+        if !used.is_empty() {
+            print!("\n## how this project uses it\n{used}");
         }
         if names.is_empty() || missed < names.len() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
     }
@@ -338,9 +394,9 @@ impl Installed {
         left_out(&self.dir, path[self.name.len()..].trim_start_matches('/')).into_iter().filter(|name| !near(name)).collect()
     }
 
-    fn find(&mut self, want: &str) -> Hit {
-        let parts: Vec<&str> = want.split('.').collect();
-        let (head, rest) = (parts[0], &parts[1..]);
+    /// What an exported name leads to, how much of the rest was followed, and
+    /// the paths that export it.
+    fn leads(&mut self, head: &str, rest: &[&str]) -> Option<(Vec<Found>, usize, Vec<String>)> {
         let mut from: Vec<String> = Vec::new();
         let mut best: Option<(Vec<Found>, usize)> = None;
         for at in 0..self.paths.len() {
@@ -373,6 +429,13 @@ impl Installed {
                 best = Some(self.walk(found, rest));
             }
         }
+        best.map(|(found, depth)| (found, depth, from))
+    }
+
+    fn find(&mut self, want: &str) -> Hit {
+        let parts: Vec<&str> = want.split('.').collect();
+        let (head, rest) = (parts[0], &parts[1..]);
+        let (best, mut from) = self.leads(head, rest).map_or((None, Vec::new()), |(found, depth, from)| (Some((found, depth)), from));
         // A path that would not load is no help while another one does.
         from.sort_by_key(|path| !self.absent(path).is_empty());
         let absent = from.first().map(|path| self.absent(path)).unwrap_or_default();
@@ -912,7 +975,7 @@ impl Installed {
         let named = asked.iter().take(pieces.iter().filter(|piece| piece.asked).map(|piece| piece.parts.len()).sum()).cloned().collect::<Vec<_>>();
         let mut bodies: Vec<String> = Vec::new();
         named.iter().filter_map(|found| self.body(found)).for_each(|body| if !bodies.contains(&body) { bodies.push(body) });
-        (fit(head, path, pieces, &guides, &[("how it is written", bodies)], ENOUGH), any)
+        (fit(head, path, pieces, &guides, &[("how this project uses it", self.usage().shown(names)), ("how it is written", bodies)], ENOUGH), any)
     }
 
     /// Shows what a small namespace holds instead of its names alone.
@@ -977,6 +1040,44 @@ impl Installed {
         }
         let short: String = whole((40, 0), self).chars().take(MOST - TAIL).collect();
         format!("{short}\n// Left out: the rest of the paths. One of them: byheart look {asked}\n")
+    }
+}
+
+/// All of a declaration, without what its comments say.
+const FULL: Measure = Measure { docs: SENTENCE, lines: usize::MAX, wide: 100_000 };
+
+impl Version for Installed {
+    fn number(&self) -> String {
+        self.manifest["version"].as_str().unwrap_or_default().to_owned()
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.dir.clone()
+    }
+
+    fn told(&mut self, want: &str) -> Told {
+        let parts: Vec<&str> = want.split('.').collect();
+        let (head, rest) = (parts[0], &parts[1..]);
+        let Some((found, depth, _)) = self.leads(head, rest) else {
+            // A module that is one value has no name for it, and names may
+            // come from a package that is not here.
+            let sure = head != "default" && !self.paths.is_empty() && self.elsewhere(head).is_none();
+            let mut names: BTreeSet<String> = BTreeSet::new();
+            for (_, spaces) in self.paths.clone() {
+                names.extend(spaces.iter().flat_map(|space| self.library.names(space)).map(|(name, _)| name));
+            }
+            return if sure { Told::Gone(close(&names, head)) } else { Told::Unsure };
+        };
+        if depth < rest.len() {
+            // It may come with a base that nobody can follow here.
+            let whole = found.iter().all(|found| found.item().is_some_and(|item| matches!(item.sort, Sort::Class | Sort::Interface | Sort::Enum))) && found.iter().all(|found| self.based(found));
+            let names: BTreeSet<String> = found.iter().flat_map(|found| self.names_in(found)).collect();
+            return if whole { Told::Gone(close(&names, rest[depth])) } else { Told::Unsure };
+        }
+        let behind = self.used(&found).into_iter().map(|(_, found)| (found.full(), lines(&found, FULL, None))).collect();
+        let outdated = found.iter().filter_map(|found| about(found, SENTENCE)).find_map(|note| note.find("deprecated").map(|at| note[at..].to_owned()));
+        // A namespace is only the way to its names.
+        Told::Said(Said { own: found.iter().filter(|found| !matches!(found, Found::Space(_))).map(|found| lines(found, FULL, None)).collect(), behind, outdated })
     }
 }
 

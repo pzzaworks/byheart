@@ -96,6 +96,8 @@ The transcript knows the difference: it holds everything the agent read before i
 
 - **One answer for a package.** `byheart look <package> <names>` follows re-exports, inherited options and generics, and prints what the names need to be used. A wrong name gets the closest real ones.
 - **Reads Rust crates, too.** `byheart look <crate> <names>` gives the path for `use`, the methods, how a value is made, and the features a name needs. See [Rust crates](#rust-crates).
+- **Shows how your project uses it.** The answer has the calls that are already in your code, each with its place, so the next one looks like yours.
+- **Tells what an upgrade changes.** `byheart changed <package>` compares the old and the new version for the names that your code uses, and an agent hears it right after it installed a new major version. See [After an upgrade](#after-an-upgrade).
 - **Says where an option goes.** `RateLimiterOptions` alone does not tell you that it is the `limiter` of a worker. The answer does, down to the call that takes it.
 - **Agents use it by themselves.** After `byheart init`, each session and subagent hears which versions are installed and how to ask.
 - **Fits in one reading.** An agent is shown about 30,000 characters of a result. The answer stays below that and says what it left out. Options keep their explanations longest.
@@ -106,7 +108,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Knows what is out of date.** `z.string().email()` still works in Zod 4, and Zod itself says to use `z.email()`. When an agent writes such a thing from memory, it hears what the package says instead.
 - **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first. Methods that no installed package names are only counted: most of them belong to the language.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
-- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name.
+- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
 - **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
 - **Opens links, if you ask.** With `--links`, web addresses written from memory are opened. You hear which ones lead nowhere, and what the others are titled.
@@ -176,11 +178,12 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 | Command | What it does |
 | --- | --- |
 | `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. If a package and a crate share a name, `npm:name` or `crate:name` picks one |
+| `byheart changed <package>` | Compares the installed version with the one before, for the names that this project uses. `--from 1.4.0` names the older one. Exits with 1 when something changed, 2 when the two cannot be compared |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it. See [exit codes](#exit-codes) |
 | `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
-| `byheart nudge --agent <name>` | The hook that speaks as a session starts and after each edit |
+| `byheart nudge --agent <name>` | The hook that speaks as a session starts, after each edit and after an install |
 | `byheart gate` | The same check as a stop hook, for an agent and its subagents |
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
@@ -216,6 +219,29 @@ Real output, shortened. The answer is read from the source on your disk. Nothing
 - **How to make one.** Constructors, builders, `Default`, the functions that return it, and the traits it has.
 
 Functions that stand in the call of a macro are read, too. Build scripts and procedural macros are not run. If one of these may have written a name, the answer says which, and not that the name does not exist. The same goes for a method that comes with a trait of the standard library, such as `map` on an iterator. A crate that is locked but not downloaded cannot be read; `cargo fetch` gets it.
+
+### After an upgrade
+
+```text
+$ byheart changed bullmq
+bullmq 5.10.0 -> 6.9.0: what this changes for the names that this project uses, read from both versions
+
+Gone:
+- Queue.getRepeatableJobs, used in src/queue.ts:8
+- Queue.removeRepeatableByKey, used in src/queue.ts:9. Close: remove
+
+Changed in what they take and give, and named in this code:
+- BaseJobOptions, behind FlowProducer, Job, Queue, Queue.add
+  `repeat` is gone. It was: repeat?: RepeatOptions
+
+Declared as before: FlowProducer, Job, Job.data, Queue.add, Worker.close, Worker.on
+```
+
+Real output, shortened. A changelog lists everything that changed; this lists what your code will feel, with the place. Lines of the changelog that name something you use come last.
+
+The version before comes from the lock file in your Git history, or from `--from`. Both versions are read from your disk: the older one from `node_modules/.pnpm`, from the caches of npm, Yarn and Bun, or from `~/.cargo`. If it is no longer there, the answer names the command that gets it without touching your project. Only declarations are compared. What a function does can change without them.
+
+An agent with the hooks of `byheart init` gets the same comparison after a command that moved a package to a new major version, once per session, and only when it matters to the code.
 
 ### Exit codes
 
@@ -281,7 +307,14 @@ These imports do not match the installed packages:
 - symbol getConnInfo (hono/conninfo) in server.ts: not exported by hono/conninfo. It is exported by `@hono/node-server/conninfo`
 ```
 
-The way out is looked up in the same package and its installed family, here `@hono`. Byheart stays silent about everything it cannot decide. In Claude Code and Codex it also checks once more before the agent stops, and sends it back once, never in a loop.
+The way out is looked up in the same package and its installed family, here `@hono`. For a Rust crate, the paths are followed as the compiler would:
+
+```text
+- symbol Alphanumeric (rand::distributions) in src/main.rs: rand 0.10.5 has no `rand::distributions`. It is at `rand::distr::Alphanumeric`
+- symbol thread_rng (rand) in src/main.rs: rand 0.10.5 has no `rand::thread_rng`. Its changelog says: Rename fn `rand::thread_rng()` to `rand::rng()` and remove from the prelude ([#1506])
+```
+
+Byheart stays silent about everything it cannot decide. In Claude Code and Codex it also checks once more before the agent stops, and sends it back once, never in a loop.
 
 In Claude Code a subagent is checked when it ends, so the one who made a mistake corrects it. The main agent hears only about what is still wrong in the files when it stops. Run `byheart init` again if you set Byheart up before it could do this.
 
@@ -333,6 +366,8 @@ A larger job with the same package, a mailer with everything in it, went to Clau
 Every program compiled, and each one did its job against a real Redis: retries, a parent that waits for its children, a daily schedule and a clean shutdown. So the difference is what it takes to get there. Without Byheart, the agent searches `node_modules` and opens one declaration file after another.
 
 With packages it knows, there is less to find out: over six larger jobs with BullMQ, the AI SDK, Effect, Inngest, Vitest with MSW and the OpenAI SDK, 24 sessions without Byheart took 10.3 calls and 103 seconds on average, and 12 with it 9.0 calls and 91 seconds, at about the same cost. Full write-up: [Cold reading](https://byheart.pzza.works/research/cold-reading).
+
+Rust crates, ten jobs with Opus 5.6 where the program had to compile and give the right answer. All ten were right both ways, in 4.2 steps instead of 6.6, 51 seconds instead of 81, and for $0.35 instead of $0.45.
 
 The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote 597 names, 316 of them by heart. Byheart confirmed 315 in the installed packages, left one open and raised no false alarm. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
 

@@ -64,3 +64,96 @@ fn a_library_may_have_another_name_than_its_crate() {
         assert_eq!(verdicts(home, &repo), [("pitch", "holds"), ("Unit", "holds")].map(|(name, verdict)| (name.to_owned(), verdict.to_owned())).into(), "{form}");
     }
 }
+
+/// What the agent hears right after it wrote a file.
+fn warned(home: &Path, repo: &Path, code: &str) -> String {
+    let file = write(repo, "src/main.rs", code);
+    let payload = json!({ "hook_event_name": "PostToolUse", "session_id": "one", "cwd": repo, "tool_name": "Write", "tool_input": { "file_path": file, "content": code }, "tool_response": {} });
+    let out = byheart(home, repo, &["nudge", "--agent", "claude"], &payload.to_string()).stdout;
+    let answer: Value = serde_json::from_slice(&out).unwrap_or_default();
+    answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_owned()
+}
+
+/// A crate with a module, a private one, a feature and what it cannot show.
+fn yard(home: &Path, repo: &Path, more: &str) {
+    write(repo, "Cargo.toml", "[package]\nname = \"yard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndice = \"2\"\n");
+    write(repo, "Cargo.lock", "version = 4\n\n[[package]]\nname = \"dice\"\nversion = \"2.0.0\"\nsource = \"registry+https://example.com/index\"\n\n[[package]]\nname = \"yard\"\nversion = \"0.1.0\"\ndependencies = [\n \"dice\",\n]\n");
+    let dir = ".cargo/registry/src/index/dice-2.0.0";
+    write(home, &format!("{dir}/Cargo.toml"), "[package]\nname = \"dice\"\nversion = \"2.0.0\"\nedition = \"2021\"\n\n[features]\nnet = []\n");
+    write(home, &format!("{dir}/src/lib.rs"), &format!("mod inner {{ pub struct Hidden; pub struct Open; }}\npub use inner::Open;\npub mod seq {{ pub trait Pick {{}} pub enum Side {{ Left, Right }} }}\n#[cfg(feature = \"net\")]\npub mod net {{ pub struct Socket; }}\npub fn roll() -> u8 {{ 4 }}\n{more}"));
+    write(home, &format!("{dir}/CHANGELOG.md"), "# Changes\n\n- Renamed `throw_all` to `roll`\n");
+}
+
+#[test]
+fn a_wrong_path_into_a_crate_is_told_at_once() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+    yard(home, &repo, "");
+    let right = "mod own;\nuse dice::{self, Open, seq::{Pick as P, Side::{self, Left}}};\nuse dice::seq::*;\nuse own::Nothing;\nfn main() { dice::roll(); dice::seq::Side::Right; own::go(); dice::Open::new(); }\n";
+    assert_eq!(warned(home, &repo, right), "");
+    let wrong = "use dice::{Pick, seq::Dise};\nuse dice::inner::Hidden;\nuse dice::net::Socket;\nfn main() { dice::throw_all(); dice::rol(); }\n";
+    let said = warned(home, &repo, wrong);
+    for want in [
+        "dice 2.0.0 has no `dice::Pick`. It is at `dice::seq::Pick`",
+        "dice 2.0.0 has no `dice::seq::Dise`",
+        "`dice::inner` is private in dice 2.0.0",
+        "needs the feature `net` of dice 2.0.0, which is not on in Cargo.toml",
+        "dice 2.0.0 has no `dice::throw_all`. Its changelog says: Renamed `throw_all` to `roll`",
+        "dice 2.0.0 has no `dice::rol`. dice has `roll`",
+    ] {
+        assert!(said.contains(want), "no `{want}` in:\n{said}");
+    }
+    assert_eq!(said.lines().count(), 7, "{said}");
+    let many = warned(home, &repo, "use dice::inner::{A, B, C, D, E, F};\n");
+    assert!(many.ends_with("`dice::inner` is private in dice 2.0.0: so it is for `E`, `F` too") && many.lines().count() == 6, "{many}");
+    // Code that is only there with the feature may need it.
+    assert_eq!(warned(home, &repo, "#[cfg(feature = \"net\")]\nuse dice::net::Socket;\n"), "");
+}
+
+#[test]
+fn what_a_crate_does_not_show_is_not_called_wrong() {
+    for more in ["include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n", "make! { Pick }\n", "pub use far_away::*;\n"] {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+        yard(home, &repo, more);
+        assert_eq!(warned(home, &repo, "use dice::Pick;\nfn main() {}\n"), "", "{more}");
+    }
+}
+
+#[test]
+fn a_feature_is_only_called_off_when_that_is_known() {
+    let code = "use dice::net::Socket;\nfn main() {}\n";
+    let yards = |manifest: &str, locked: &str| {
+        let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+        yard(home, &repo, "");
+        let add = |file: &str, more: &str| write(&repo, file, &(std::fs::read_to_string(repo.join(file)).unwrap() + more));
+        add("Cargo.toml", manifest);
+        add("Cargo.lock", locked);
+        warned(home, &repo, code)
+    };
+    assert!(yards("", "").contains("needs the feature `net`"));
+    assert_eq!(yards("\n[features]\nonline = [\"dice/net\"]\n", ""), "", "a feature of the project may turn it on");
+    assert_eq!(yards("", "\n[[package]]\nname = \"far\"\nversion = \"1.0.0\"\nsource = \"registry+https://example.com/index\"\ndependencies = [\n \"dice\",\n]\n"), "", "a crate that is not here may turn it on");
+}
+
+#[test]
+fn code_for_another_system_is_left_alone() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+    yard(home, &repo, "");
+    let code = "use dice::Nothing;\nfn main() {}\n";
+    assert!(warned(home, &repo, code).contains("has no `dice::Nothing`"));
+    write(&repo, "Cargo.toml", "[package]\nname = \"yard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[target.'cfg(target_os = \"plan9\")'.dependencies]\ndice = \"2\"\n");
+    assert_eq!(warned(home, &repo, code), "");
+}
+
+#[test]
+fn what_a_build_script_writes_is_known_from_the_script() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+    yard(home, &repo, "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n");
+    write(home, ".cargo/registry/src/index/dice-2.0.0/build.rs", "fn main() { std::fs::write(out(), \"pub struct Made;\").unwrap(); }\n");
+    let said = warned(home, &repo, "use dice::{Made, Mode};\nfn main() {}\n");
+    assert!(said.contains("has no `dice::Mode`") && !said.contains("`dice::Made`"), "{said}");
+}

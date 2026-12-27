@@ -641,3 +641,22 @@ fn what_a_trait_of_the_standard_library_gives_is_never_denied() {
         "## Weight::into: it has this from the trait Into.",
     ]);
 }
+
+#[test]
+fn a_macro_that_is_declared_for_two_cases_drops_nothing() {
+    let yard = Yard::new("[dependencies]\ndice = \"1\"\n");
+    let two = "#[cfg(not(far_away))]\n#[macro_use]\nmod on { macro_rules! when_far { ($($t:tt)*) => { $($t)* }; } }\n#[cfg(far_away)]\n#[macro_use]\nmod off { macro_rules! when_far { ($($t:tt)*) => {}; } }\n";
+    yard.has("dice", "1.0.0", "", &[("src/lib.rs", &format!("{two}when_far! {{\n/// Six sides.\npub struct Dice;\n}}\n"))]);
+    yard.lock(&["dice 1.0.0", "yard 0.1.0 dice"]);
+    has(&yard.look(&["dice", "Dice"]), &["use dice::Dice", "// Six sides"]);
+}
+
+#[test]
+fn a_long_chain_of_macro_calls_is_followed() {
+    let yard = Yard::new("[dependencies]\ndice = \"1\"\n");
+    let sides: String = (0..60).map(|side| format!("S{side},\n")).collect();
+    let rules = "macro_rules! sides {\n    (@take { $v:vis $name:ident [$($done:tt)*] }) => { $v enum $name { $($done)* } };\n    (@take { $v:vis $name:ident [$($done:tt)*] } $one:ident, $($more:tt)*) => { sides! { @take { $v $name [$($done)* $one,] } $($more)* } };\n    ($v:vis enum $name:ident { $($all:tt)* }) => { sides! { @take { $v $name [] } $($all)* } };\n}\n";
+    yard.has("dice", "1.0.0", "", &[("src/lib.rs", &format!("{rules}sides! {{ pub enum Side {{\n{sides}}} }}\n"))]);
+    yard.lock(&["dice 1.0.0", "yard 0.1.0 dice"]);
+    has(&yard.look(&["dice", "Side"]), &["use dice::Side", "pub enum Side {", "S59"]);
+}

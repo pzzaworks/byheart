@@ -3,6 +3,7 @@
 mod answer;
 mod calls;
 mod cargo;
+mod changed;
 mod claim;
 mod comments;
 mod dated;
@@ -13,12 +14,16 @@ mod guides;
 mod library;
 mod links;
 mod look;
+mod moved;
+mod older;
 mod origin;
 mod own;
+mod paths;
 mod report;
 mod rust;
 mod show;
 mod typed;
+mod usage;
 mod verify;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -101,6 +106,15 @@ enum Command {
         /// Exports, their members as in `Queue.add` or `Runtime::block_on`, options, and types. Without any, the exports are listed.
         names: Vec<String>,
     },
+    /// Show what an upgrade of a package changes for the names that this project uses.
+    #[command(after_help = "The older version is read from what npm, pnpm, bun, yarn or Cargo still have on this machine. Exit code: 0 when all is declared as before, 1 when something changed, 2 when the versions cannot be compared.")]
+    Changed {
+        /// A package or a crate that is installed.
+        package: String,
+        /// The version to compare with. By default the one before, as the lock file in Git has it.
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Set byheart up for the agents on this machine, through their own hooks.
     Init {
         /// Only these agents, for example `claude,codex`.
@@ -135,7 +149,7 @@ fn main() -> anyhow::Result<ExitCode> {
     agent_sessions::allow_closed_pipe();
     let cli = Cli::parse();
     // A build that asks must not take a failure for a finding.
-    let (checks, looks) = (matches!(cli.command, Command::Check { .. }), matches!(cli.command, Command::Look { .. }));
+    let (checks, looks) = (matches!(cli.command, Command::Check { .. }), matches!(cli.command, Command::Look { .. } | Command::Changed { .. }));
     match run(cli) {
         Err(error) if checks => {
             eprintln!("the check failed: {error:#}");
@@ -196,6 +210,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Blame { file } => blame(&repo, &file)?,
         Command::Look { package, names } => return look::look(&repo, &package, &names),
+        Command::Changed { package, from } => return look::changed(&repo, &package, from.as_deref()),
         Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload)?,
         Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),
     }
@@ -475,6 +490,9 @@ fn at_start(agent: &str, payload: &str) -> Option<String> {
     look::announcement(&Path::new(folder).canonicalize().ok()?).map(|text| agent_sessions::reply::reply(agent, &payload, &text))
 }
 
+/// So many names that are wrong for one reason get a line of their own.
+const ALIKE: usize = 4;
+
 /// Looks at what a tool call has just written. It speaks only of imports that
 /// the installed package surely does not export: a package may still be about
 /// to be installed, but a name that is not in it will not appear.
@@ -489,7 +507,12 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
     let Some(session) = hook::moment(agent, &payload) else { return Ok(None) };
     let cwd = session.cwd.clone().unwrap_or_else(|| ".".into()).canonicalize()?;
     let mut lines = Vec::new();
+    let mut upgrades = None;
     for action in just_done(session, &payload, &cwd) {
+        if let Action::Shell { command } = &action {
+            let id = ["session_id", "conversation_id", "sessionId", "sessionID"].into_iter().find_map(|key| payload[key].as_str()).unwrap_or_default();
+            upgrades = upgrades.or_else(|| moved::told(command, &cwd, id));
+        }
         let Action::Write { path, added, removed } = action else { continue };
         let Some(folder) = cwd.join(&path).parent().filter(|folder| folder.is_dir()).map(Path::to_path_buf) else { continue };
         let repo = hook::project(&folder);
@@ -500,22 +523,30 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
         // The file has the whole import, of which an edit may show one name.
         let code = std::fs::read_to_string(repo.join(&file)).unwrap_or_default();
         let mut seen = HashSet::new();
-        for (claim, line) in claim::placed(&file, &code) {
+        // One wrong path may stand before many names.
+        let mut same: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (claim, line) in claim::placed(&file, &code).into_iter().chain(claim::inline(&file, &code)) {
             let item = Traced { claim, file: file.clone(), also: Vec::new(), origin: Origin::Heart, ran: false };
             let path = if item.claim.class == claim::Class::Symbol { item.claim.of.as_deref() } else { Some(item.claim.text.as_str()) };
-            let ours = || path.is_some_and(|path| own::owns(&repo, claim::Language::Script, path, &file));
+            let ours = || path.is_some_and(|path| claim::language(&file).is_some_and(|language| own::owns(&repo, language, path, &file)));
             // An edit may only repeat a line, to say where it belongs.
             let new = wrote(&added, &repo, &file, line) && !wrote(&removed, &repo, &file, line);
             if !sure(&item) || !new || !seen.insert(item.claim.clone()) || ours() {
                 continue;
             }
             if let Verdict::Missing(why) = installed.check(&item) {
-                lines.push(finding(&item, &why, None, &installed));
+                let known = same.entry(why.clone()).or_default();
+                known.push(format!("`{}`", item.claim.text));
+                if known.len() <= ALIKE {
+                    lines.push(finding(&item, &why, None, &installed));
+                }
             }
         }
+        lines.extend(same.into_iter().filter(|(_, names)| names.len() > ALIKE).map(|(why, names)| format!("- {why}: so it is for {} too", names[ALIKE..].join(", "))));
     }
-    let text = (!lines.is_empty()).then(|| format!("These imports do not match the installed packages:\n{}", lines.join("\n")));
-    Ok(text.map(|text| agent_sessions::reply::reply(agent, &payload, &text)))
+    let imports = (!lines.is_empty()).then(|| format!("These imports do not match the installed packages:\n{}", lines.join("\n")));
+    let text = [imports, upgrades].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    Ok((!text.is_empty()).then(|| agent_sessions::reply::reply(agent, &payload, &text)))
 }
 
 /// What the call in a payload did. Which lines a shell command wrote depends on

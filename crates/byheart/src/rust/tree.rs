@@ -2,7 +2,7 @@
 //! to be there. Nothing is built, and a file that cannot be parsed is left out.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ use super::gates::Cfg;
 use crate::cargo::{Choice, Package, Project, Switch};
 
 /// A macro that writes a call of itself ends somewhere.
-const DEEP: usize = 24;
+const DEEP: usize = 128;
 
 /// A condition that many items share.
 pub type Gate = Rc<Cfg>;
@@ -105,8 +105,9 @@ pub struct Crate {
     pub package: Rc<Package>,
     pub modules: Vec<Module>,
     pub impls: Vec<Impl>,
-    /// A part of it is written by its build script, which is not run here.
-    pub generated: bool,
+    /// The modules that hold a part which its build script writes. It is not run
+    /// here.
+    pub generated: Vec<usize>,
     /// Calls of macros that were not read in full: they may write more.
     pub closed: Vec<Rc<syn::ItemMacro>>,
     /// The files that could not be read.
@@ -242,6 +243,8 @@ struct Reader<'a> {
     out: Crate,
     /// The macros that were declared so far, by name.
     rules: HashMap<String, TokenStream>,
+    /// Those that are declared twice, and nobody can tell here which one counts.
+    double: HashSet<String>,
     /// Calls of macros that were not declared yet.
     waiting: Vec<(Spot, syn::ItemMacro)>,
 }
@@ -252,7 +255,7 @@ impl<'a> Reader<'a> {
         let unread = if parsed.is_none() { vec![file.to_path_buf()] } else { Vec::new() };
         let parsed = parsed.unwrap_or(syn::File { shebang: None, attrs: Vec::new(), items: Vec::new() });
         let root = Module { up: None, entries: Vec::new(), uses: Vec::new(), attrs: parsed.attrs, source: file.to_path_buf(), line: 1 };
-        let mut reader = Self { world, out: Crate { package: package.clone(), modules: vec![root], impls: Vec::new(), generated: false, closed: Vec::new(), unread }, rules: HashMap::new(), waiting: Vec::new() };
+        let mut reader = Self { world, out: Crate { package: package.clone(), modules: vec![root], impls: Vec::new(), generated: Vec::new(), closed: Vec::new(), unread }, rules: HashMap::new(), double: HashSet::new(), waiting: Vec::new() };
         let spot = Spot { module: 0, file: file.to_path_buf(), dir: file.parent().unwrap_or(file).to_path_buf(), gates: Vec::new(), depth: 0 };
         reader.items(&spot, parsed.items);
         // A macro that is brought in by a path may stand further down.
@@ -303,6 +306,9 @@ impl<'a> Reader<'a> {
                 Some(name) if item.mac.path.is_ident("macro_rules") => {
                     let name = name.clone();
                     let off = gates.iter().chain(&spot.gates).any(|cfg| self.world.holds(&self.out.package, cfg) == Some(false));
+                    if !off && gates.iter().chain(&spot.gates).any(|cfg| self.world.holds(&self.out.package, cfg).is_none()) && self.rules.contains_key(&name.to_string()) {
+                        self.double.insert(name.to_string());
+                    }
                     if !off || !self.rules.contains_key(&name.to_string()) {
                         self.rules.insert(name.to_string(), item.mac.tokens.clone());
                     }
@@ -415,11 +421,11 @@ impl<'a> Reader<'a> {
         let Some(name) = call.mac.path.segments.last().map(|part| part.ident.to_string()) else { return };
         let inner = Spot { depth: spot.depth + 1, ..spot.clone() };
         if spot.depth > DEEP {
-            return;
+            return self.out.closed.push(Rc::new(call));
         }
         if name == "include" {
             let Ok(path) = call.mac.parse_body::<syn::LitStr>() else {
-                self.out.generated = true;
+                self.out.generated.push(spot.module);
                 return;
             };
             let file = spot.file.with_file_name("").join(path.value());
@@ -445,7 +451,9 @@ impl<'a> Reader<'a> {
             }
             return;
         }
-        let written = self.rules.get(&name).and_then(|rules| expand(rules.clone(), &call.mac.tokens));
+        // The other one may keep what this one drops.
+        let dropped = |tokens: &TokenStream| tokens.is_empty() && self.double.contains(&name);
+        let written = self.rules.get(&name).and_then(|rules| expand(rules.clone(), &call.mac.tokens)).filter(|tokens| !dropped(tokens));
         if let Some(parsed) = written.clone().and_then(|tokens| syn::parse2::<syn::File>(tokens).ok()) {
             return self.items(&inner, parsed.items);
         }

@@ -41,7 +41,10 @@ pub struct Libraries {
 
 impl Lock {
     pub fn read(dir: &Path) -> Self {
-        let text = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
+        Self::parse(&std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default())
+    }
+
+    pub fn parse(text: &str) -> Self {
         let mut out = Self::default();
         for block in text.split("[[package]]") {
             let (Some(name), Some(version)) = (field(block, "name"), field(block, "version")) else { continue };
@@ -154,6 +157,11 @@ pub struct Dep {
     target: Option<String>,
 }
 
+/// Whether a `[target.'...']` is surely for another system.
+fn foreign(target: &str) -> bool {
+    Cfg::of_target(target).is_some_and(|cfg| cfg.holds(&|_| false) == Some(false))
+}
+
 const TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 fn texts(value: &Value) -> Vec<String> {
@@ -208,6 +216,14 @@ impl Package {
     /// What code calls it when nobody renames it.
     pub fn library(&self) -> String {
         plainly(self.manifest["lib"]["name"].as_str().unwrap_or(&self.name))
+    }
+
+    /// Whether its build script may write something with this name. One that
+    /// reads nothing and has no help writes only what stands in it.
+    pub fn may_write(&self, name: &str) -> bool {
+        const READS: [&str; 7] = ["read_to_string", "read_dir", "fs::read", "File::open", "OpenOptions", "include_str", "include_bytes"];
+        let script = self.dir.join(self.manifest["package"]["build"].as_str().unwrap_or("build.rs"));
+        self.deps.iter().any(|dep| dep.table == "build-dependencies") || std::fs::read_to_string(script).map_or(true, |text| text.contains(name) || READS.iter().any(|word| text.contains(word)))
     }
 
     /// The file that its library begins with.
@@ -418,7 +434,7 @@ impl Project {
             if at == 0 && plainly(&member.name) == asked {
                 break;
             }
-            for same in ways {
+            for (way, same) in ways.into_iter().enumerate() {
                 let Some(dep) = member.deps.iter().find(|dep| same(member, dep)) else { continue };
                 if let Some(package) = self.follow(member, dep) {
                     let guessed = dep.path.is_none() && self.version(member, dep).is_some_and(|(_, sure)| !sure);
@@ -426,6 +442,10 @@ impl Project {
                     return Answer::Here(Choice { others: self.others(&package), own: self.owns(&package), package, called, by: Some(member.clone()), guessed });
                 }
                 away = away.or_else(|| Some(self.version(member, dep).map_or_else(|| dep.of.clone(), |(version, _)| format!("{} {version}", dep.of))));
+                // This is what the name means here, and no other version of it.
+                if way == 0 {
+                    break;
+                }
             }
         }
         if let Some(member) = self.members.iter().find(|member| plainly(&member.name) == asked || member.library() == asked) {
@@ -442,6 +462,36 @@ impl Project {
             }
         }
         Answer::No
+    }
+
+    /// Whether the project asks for this crate only on other systems than this
+    /// one, so that code which names it is not compiled here.
+    pub fn elsewhere(&self, choice: &Choice) -> bool {
+        let Some(by) = &choice.by else { return false };
+        let mut same = by.deps.iter().filter(|dep| dep.of == choice.package.name).peekable();
+        same.peek().is_some() && same.all(|dep| dep.target.as_deref().is_some_and(foreign))
+    }
+
+    /// Whether a feature of the project itself turns this one on.
+    pub fn may_turn_on(&self, choice: &Choice, feature: &str) -> bool {
+        let Some(by) = &choice.by else { return false };
+        let names = by.deps.iter().filter(|dep| dep.of == choice.package.name).map(|dep| dep.name.as_str());
+        let ways: Vec<String> = names.flat_map(|name| [format!("{name}/{feature}"), format!("{name}?/{feature}")]).collect();
+        by.manifest["features"].as_object().into_iter().flatten().any(|(_, list)| texts(list).iter().any(|own| ways.contains(own)))
+    }
+
+    /// Whether every locked crate that needs this one is here, so that it is known
+    /// which features they turn on.
+    pub fn whole(&self, choice: &Choice) -> bool {
+        let Some(lock) = &self.lock else { return false };
+        let (name, both) = (&choice.package.name, format!("{} {}", choice.package.name, choice.package.version));
+        let needs = |one: &&Locked| one.needs.iter().any(|need| need == name || need.starts_with(&both));
+        lock.crates.iter().filter(needs).all(|one| one.source.is_none() || self.load(&one.name, &one.version).is_some())
+    }
+
+    /// The same crate in another version, where that was downloaded.
+    pub fn instead(&self, choice: Choice, version: &str) -> Option<Choice> {
+        Some(Choice { package: self.load(&choice.package.name, version)?, ..choice })
     }
 
     fn owns(&self, package: &Package) -> bool {
@@ -553,8 +603,7 @@ struct Flow<'a> {
 
 impl Flow<'_> {
     fn bring(&mut self, from: &Rc<Package>, dep: &Dep) {
-        let off = |target: &String| Cfg::of_target(target).is_some_and(|cfg| cfg.holds(&|_| false) == Some(false));
-        if dep.target.as_ref().is_some_and(off) {
+        if dep.target.as_deref().is_some_and(foreign) {
             return;
         }
         let Some(package) = self.project.follow(from, dep) else { return };
