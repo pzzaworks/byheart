@@ -413,7 +413,7 @@ A larger job with the same package, a mailer with everything in it, went to Clau
 
 Every program compiled, and each one did its job against a real Redis: retries, a parent that waits for its children, a daily schedule and a clean shutdown. So the difference is what it takes to get there. Without Byheart, the agent searches `node_modules` and opens one declaration file after another.
 
-With packages it knows, there is less to find out: over six larger jobs with BullMQ, the AI SDK, Effect, Inngest, Vitest with MSW and the OpenAI SDK, 24 sessions without Byheart took 10.3 calls and 103 seconds on average, and 12 with it 9.0 calls and 91 seconds, at about the same cost. Full write-up: [Cold reading](https://byheart.pzza.works/research/cold-reading).
+With packages it knows, it saves a step or two: over six larger jobs with BullMQ, the AI SDK, Effect, Inngest, Vitest with MSW and the OpenAI SDK, 24 sessions without Byheart took 10.3 calls and 103 seconds on average, and 12 with it 9.0 calls and 91 seconds, at about the same cost. Full write-up: [Cold reading](https://byheart.pzza.works/research/cold-reading).
 
 Rust crates, ten jobs with Opus 5.6 where the program had to compile and give the right answer. All ten were right both ways, in 4.2 steps instead of 6.6, 51 seconds instead of 81, and for $0.35 instead of $0.45.
 
@@ -423,7 +423,7 @@ The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote
 
 Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-`look` reads npm packages with type declarations. Of a package without them it only says where a name stands in the code. It also reads the source of Rust crates, and the stubs or the source of Python packages; other languages are not covered. `byheart changed` compares npm packages and Rust crates, not Python packages. Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations, the source of Rust crates, and the stubs or the source of Python packages. For an npm package without types it says where a name stands in the code. `byheart changed` compares npm packages and Rust crates. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 
