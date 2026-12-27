@@ -193,3 +193,102 @@ fn an_agent_hears_of_an_upgrade_once_and_only_if_it_matters() {
     desk.file("package-lock.json", &lock("2.0.0"));
     has(&heard(&desk, "d", "npm install"), &["`byheart changed post --from 3.0.0`"]);
 }
+
+const SITE: &str = ".venv/lib/python3.13/site-packages";
+const BEFORE: &str = "class Job:\n    def __init__(self, name): ...\n    def wait(self, *, limit=1): ...\n    def stop(self): ...\n\ndef send(to: str, body: str = '', *, wait: float = 1.0) -> Job: ...\ndef plain(a: str) -> str: ...\ndef gone(): ...\ndef moved(): ...\n";
+
+impl Desk {
+    /// A Python project on the new version of a package.
+    fn py() -> Self {
+        let desk = Self { home: tempfile::tempdir().unwrap(), repo: tempfile::tempdir().unwrap() };
+        desk.file("pyproject.toml", "[project]\nname = \"desk\"\nversion = \"0.1.0\"\ndependencies = [\"post-box\"]\n");
+        desk.file(".venv/pyvenv.cfg", "home = /usr/bin\nversion = 3.13.1\n");
+        let after = "from typing import Optional\n\nclass Job:\n    def __init__(self, name, *, id): ...\n    def wait(self, *, seconds=1): ...\n\ndef send(to: str, body: Optional[str] = '', *, delay: float = 1.0) -> Job: ...\ndef plain(a: str, more: int = 1) -> str: ...\n";
+        for (path, text) in wheel("2.0", after) {
+            desk.file(&format!("{SITE}/{path}"), &text);
+        }
+        desk.file(&format!("{SITE}/post/other.py"), "def moved(): ...\n");
+        desk.file("app/send.py", "from post import Job, send, plain, gone, moved\n\ngone()\nsend('a', wait=2)\nplain('a')\nmoved()\njob = Job('a')\njob.wait(limit=3)\njob.stop()\n");
+        desk
+    }
+
+    /// What uv keeps of a download.
+    fn cached(&self) {
+        wheel("1.4", BEFORE).iter().for_each(|(path, text)| {
+            write(self.home.path(), &format!(".cache/uv/archive-v0/aB3/{path}"), text);
+        });
+    }
+}
+
+/// The files of the package `post-box`, which code calls `post`.
+fn wheel(version: &str, code: &str) -> [(String, String); 3] {
+    let info = format!("Post_Box-{version}.dist-info");
+    [("post/__init__.py".into(), code.into()), (format!("{info}/METADATA"), format!("Metadata-Version: 2.4\nName: Post-Box\nVersion: {version}\n")), (format!("{info}/RECORD"), "post/__init__.py,,\n".into())]
+}
+
+/// A zip archive in which nothing is made smaller.
+fn zip(files: &[(String, String)]) -> Vec<u8> {
+    let sum = |bytes: &[u8]| !bytes.iter().fold(u32::MAX, |sum, byte| (0..8).fold(sum ^ u32::from(*byte), |sum, _| (sum >> 1) ^ (0xEDB8_8320 & (sum & 1).wrapping_neg())));
+    let (mut out, mut list) = (Vec::new(), Vec::new());
+    for (path, text) in files {
+        let size = u32::try_from(text.len()).unwrap().to_le_bytes();
+        let about = [&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0][..], &sum(text.as_bytes()).to_le_bytes(), &size, &size, &u16::try_from(path.len()).unwrap().to_le_bytes(), &[0, 0]].concat();
+        let at = u32::try_from(out.len()).unwrap().to_le_bytes();
+        list.extend([b"PK\x01\x02\x14\x00", &about[..], &[0; 10], &at, path.as_bytes()].concat());
+        out.extend([b"PK\x03\x04", &about[..], path.as_bytes(), text.as_bytes()].concat());
+    }
+    let (count, at) = (u16::try_from(files.len()).unwrap().to_le_bytes(), u32::try_from(out.len()).unwrap().to_le_bytes());
+    let size = u32::try_from(list.len()).unwrap().to_le_bytes();
+    [out, list, [b"PK\x05\x06\0\0\0\0", &count[..], &count, &size, &at, &[0, 0]].concat()].concat()
+}
+
+#[test]
+fn python_packages_are_compared_too() {
+    let desk = Desk::py();
+    desk.cached();
+    let (code, text) = desk.changed(&["post-box", "--from", "1.4"]);
+    assert_eq!(code, 1, "{text}");
+    has(&text, &["post-box 1.4 -> 2.0"]);
+    has(under(&text, "Gone"), &["- gone, used in app/send.py:3", "- Job.stop, used in app/send.py:9", "- moved, used in app/send.py:6. Close: from post.other import moved"]);
+    let changed = under(&text, "Changed");
+    has(changed, &["- send, used in app/send.py:4\n  before: def send(to: str, body: str = '', *, wait: float = 1.0) -> Job\n  now:    def send(", "- Job, used in app/send.py:7\n  before: def __init__(self, name)\n  now:    def __init__(self, name, *, id)", "- Job.wait, used in app/send.py:8"]);
+    has(&text, &["Declared as before: plain"]);
+}
+
+#[test]
+fn an_older_python_package_comes_from_this_machine_or_not_at_all() {
+    let desk = Desk::py();
+    let (code, text) = desk.changed(&["post-box", "--from", "1.4"]);
+    assert_eq!(code, 2, "{text}");
+    has(&text, &["post-box 1.4 is no longer on this machine", "pip download --no-deps", "post-box==1.4"]);
+    let (code, text) = desk.changed(&["post-box"]);
+    assert_eq!(code, 2, "{text}");
+    has(&text, &["--from"]);
+    // pip keeps a wheel under a name that says nothing.
+    let pip = if cfg!(target_os = "macos") { "Library/Caches/pip" } else { ".cache/pip" };
+    let body = desk.home.path().join(pip).join("http-v2/a/b/abc.body");
+    std::fs::create_dir_all(body.parent().unwrap()).unwrap();
+    std::fs::write(&body, zip(&wheel("1.4", BEFORE))).unwrap();
+    has(&desk.changed(&["py:post-box", "--from", "1.4"]).1, &["post-box 1.4 -> 2.0", "- gone, used in"]);
+    std::fs::remove_file(body).unwrap();
+    // Another environment of the project may have it.
+    for (path, text) in wheel("1.4", BEFORE) {
+        desk.file(&format!("old/.venv/lib/python3.12/site-packages/{path}"), &text);
+    }
+    has(&desk.changed(&["post-box", "--from", "1.4"]).1, &["post-box 1.4 -> 2.0", "- gone, used in"]);
+}
+
+#[test]
+fn an_agent_hears_of_an_upgrade_of_a_python_package() {
+    let desk = Desk::py();
+    desk.cached();
+    let lock = |version: &str| format!("version = 1\n\n[[package]]\nname = \"post-box\"\nversion = \"{version}\"\nsource = {{ registry = \"https://example.com/simple\" }}\n");
+    desk.git(&["init", "-q"]);
+    desk.file("uv.lock", &lock("1.4"));
+    desk.git(&["add", "uv.lock"]);
+    desk.git(&["commit", "-q", "-m", "one"]);
+    desk.file("uv.lock", &lock("2.0"));
+    has(&heard(&desk, "a", "uv add 'post-box>=2'"), &["A new major version is installed", "Post-Box 1.4 -> 2.0", "- gone, used in app/send.py:3"]);
+    assert_eq!(heard(&desk, "a", "uv sync"), "", "it was told already");
+    has(&desk.changed(&["post-box"]).1, &["post-box 1.4 -> 2.0"]);
+}

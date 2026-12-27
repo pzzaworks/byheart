@@ -22,16 +22,17 @@ pub enum End {
 
 /// A crate that paths are followed through.
 pub struct Paths {
-    world: World,
-    root: usize,
+    pub(super) world: World,
+    pub(super) root: usize,
 }
 
 /// The crate that code in this folder finds under a name, if it is one that was
-/// downloaded: the project's own may be half written.
+/// downloaded: the project's own may be half written. One that only other crates
+/// ask for has no name here: a macro that says it means what its caller has.
 pub fn paths(folder: &Path, name: &str) -> Option<Paths> {
     let project = projects(folder, 0).next()?;
     let Answer::Here(choice) = project.find(name) else { return None };
-    if project.elsewhere(&choice) {
+    if project.asker(&choice).is_none() || project.elsewhere(&choice) {
         return None;
     }
     let world = World::new(project, choice);

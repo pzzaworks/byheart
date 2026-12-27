@@ -46,6 +46,9 @@ pub trait Version {
 }
 
 static HOLDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:export |declare |default |abstract |pub |unsafe |const )*(class|interface|enum|struct|union|trait|type)\b[^\n]*\{$").expect("a valid pattern"));
+/// A class of Python, and what stands in it.
+static CLASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^class \w+.*:$").expect("a valid pattern"));
+static FIELD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:@.*?\s)?(?:(?:async\s+)?def\s+)?(\w+)").expect("a valid pattern"));
 static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"^(?:(?:pub|readonly|static|get|set|async|abstract|unsafe|const|fn|type)\s+)*(?:"([^"]+)"|'([^']+)'|([A-Za-z_$][\w$]*))"#).expect("a valid pattern"));
 
 /// A declaration taken apart.
@@ -93,6 +96,16 @@ fn shape(lines: &[String]) -> Shape {
     let code: Vec<(&str, &str)> = lines.iter().map(|line| apart(line)).filter(|(code, _)| !code.trim().is_empty()).collect();
     let Some((first, _)) = code.first() else { return out };
     out.text = plain(&code.iter().map(|(code, _)| *code).collect::<Vec<_>>().join("\n"));
+    if CLASS.is_match(first) {
+        // One that is a dictionary is made and read by its keys.
+        (out.holds, out.class) = (true, !first.ends_with("(TypedDict):"));
+        for (line, _) in &code[1..] {
+            if let Some(key) = FIELD.captures(line.trim()) {
+                out.members.entry(key[1].to_owned()).or_default().push(plain(line));
+            }
+        }
+        return out;
+    }
     // All of it may stand on one line.
     let one = first.trim_end();
     let body = one.find(" {").map(|at| at + 1).filter(|at| code.len() == 1 && closes(&one[*at..]) == Some(one.len() - at - 1));
@@ -267,7 +280,7 @@ fn form(text: &str) -> Form {
 
 /// The name that a function was declared with.
 fn named(line: &str) -> Option<String> {
-    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:function|fn)\s+([A-Za-z_$][\w$]*)").expect("a valid pattern"));
+    static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:function|fn|def)\s+([A-Za-z_$][\w$]*)").expect("a valid pattern"));
     NAME.captures(line).map(|hit| hit[1].to_owned())
 }
 
@@ -280,9 +293,94 @@ enum Grade {
     Changed,
 }
 
+/// A function of Python as its callers see it.
+struct Call {
+    takes: Vec<Taken>,
+    gives: BTreeSet<String>,
+    waits: bool,
+}
+
+struct Taken {
+    name: String,
+    stars: usize,
+    kind: BTreeSet<String>,
+    free: bool,
+    /// It can only be given by name.
+    named: bool,
+}
+
+/// The types that one of Python stands for: `Optional[str]` is `str | None`.
+fn kinds(text: &str) -> BTreeSet<String> {
+    static FROM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[a-z_][\w]*\.").expect("a valid pattern"));
+    static OLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:List|Dict|Set|Tuple|Type|FrozenSet)\[").expect("a valid pattern"));
+    let text: String = text.chars().filter(|char| !char.is_whitespace() && !matches!(char, '"' | '\'')).collect();
+    let text = FROM.replace_all(&text, "");
+    let text = OLD.replace_all(&text, |hit: &regex::Captures| hit[0].to_lowercase());
+    let inner = |name: &str| text.strip_prefix(name).filter(|rest| closes(&format!("[{rest}")) == Some(rest.len())).map(|rest| &rest[..rest.len() - 1]);
+    if let Some(one) = inner("Optional[") {
+        return kinds(one).into_iter().chain(["None".to_owned()]).collect();
+    }
+    let list = inner("Union[").map(|list| split(list, b",")).unwrap_or_else(|| split(&text, b"|"));
+    if list.len() < 2 { list.into_iter().collect() } else { list.iter().flat_map(|one| kinds(one)).collect() }
+}
+
+fn call(text: &str) -> Option<Call> {
+    static DEF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:@.*?\s)?(async\s+)?def\s+\w+(?:\[[^(]*\])?\(").expect("a valid pattern"));
+    let hit = DEF.captures(text)?;
+    let rest = &text[hit[0].len() - 1..];
+    let end = closes(rest)?;
+    let mut takes: Vec<Taken> = Vec::new();
+    let mut named = false;
+    for part in parts(&rest[1..end]) {
+        if part == "/" {
+            continue;
+        }
+        let stars = part.len() - part.trim_start_matches('*').len();
+        let (whole, value) = split_value(part.trim_start_matches('*'));
+        let (name, kind) = whole.split_once(':').unwrap_or((whole, ""));
+        if !name.is_empty() {
+            takes.push(Taken { name: name.trim().to_owned(), stars, kind: kinds(kind), free: value || stars > 0, named });
+        }
+        named |= stars == 1;
+    }
+    Some(Call { takes, gives: kinds(rest[end + 1..].trim_start().trim_start_matches("->")), waits: hit.get(1).is_some() })
+}
+
+/// What stands before the `=` of a parameter, and whether there is one.
+fn split_value(text: &str) -> (&str, bool) {
+    text.split_once('=').map_or((text, false), |(before, _)| (before.trim(), true))
+}
+
+/// The same as `grade`, for calls in Python: they give by place or by name.
+fn felt(old: &Call, new: &Call) -> Grade {
+    // Many have no types, or got them only later.
+    let fits = |few: &BTreeSet<String>, all: &BTreeSet<String>| few.is_empty() || all.is_empty() || all.contains("Any") || few.contains("Any") || few.is_subset(all);
+    let stars = |call: &Call, stars: usize| call.takes.iter().any(|one| one.stars == stars);
+    let plain = |call: &Call, name: &str| call.takes.iter().filter(|one| one.stars == 0).position(|one| one.name == name);
+    let taken = old.takes.iter().filter(|one| !one.name.starts_with('_')).all(|one| {
+        if one.stars > 0 {
+            return stars(new, one.stars);
+        }
+        let Some(at) = plain(new, &one.name) else { return one.named && stars(new, 2) };
+        let next = new.takes.iter().filter(|one| one.stars == 0).nth(at).expect("it was found there");
+        fits(&one.kind, &next.kind) && (next.free || !one.free) && (one.named || !next.named && plain(old, &one.name) == Some(at))
+    });
+    let given = new.takes.iter().all(|one| one.free || plain(old, &one.name).is_some());
+    if old.waits != new.waits || !taken || !given || !fits(&new.gives, &old.gives) {
+        return Grade::Changed;
+    }
+    let same = old.gives == new.gives && old.takes.iter().all(|one| new.takes.iter().any(|next| next.name == one.name && next.kind == one.kind));
+    if same { Grade::Same } else { Grade::Slight }
+}
+
 fn grade(old: &str, new: &str) -> Grade {
     if old == new {
         return Grade::Same;
+    }
+    match (call(old), call(new)) {
+        (Some(old), Some(new)) => return felt(&old, &new),
+        (None, None) => {}
+        _ => return Grade::Changed,
     }
     let (old, new) = (form(old), form(new));
     if old.gives != new.gives || (old.free && !new.free) {
@@ -350,7 +448,7 @@ fn own(old: &[Shape], new: &[Shape], used: &Used) -> (Grade, String, Vec<String>
     for (shape, next) in old.iter().filter(|shape| shape.holds).filter_map(|shape| Some((shape, new.iter().find(|next| next.holds && next.class == shape.class)?))) {
         // The methods of a class are compared where they are called, and how
         // it is made only where it is made.
-        for (key, texts) in shape.members.iter().filter(|(key, _)| !shape.class || used.made && *key == "constructor") {
+        for (key, texts) in shape.members.iter().filter(|(key, _)| !shape.class || used.made && matches!(key.as_str(), "constructor" | "__init__")) {
             let known = shape.class || used.near.contains(key);
             if !known && next.members.get(key).is_none_or(|next| differs(texts, next).0 == Grade::Changed) {
                 others.push(key.clone());
@@ -596,6 +694,26 @@ mod tests {
         assert!(grade("const list: <A extends B>(of: A) => List<A>", "function list<T>(of: T): List<T>") == Grade::Same);
         assert!(grade("url?: string", "url: string") == Grade::Changed && grade("url: string", "url?: string") == Grade::Slight);
         assert!(grade("read(a: string): Promise<string>", "read(a: string): Promise<number>") == Grade::Changed);
+    }
+
+    #[test]
+    fn calls_of_python_give_by_place_or_by_name() {
+        let old = "def send(self, to: str, body: Optional[bytes] = None, *, wait: float = 1.0) -> Union[Job, None]";
+        for (new, want) in [
+            ("def send(self, to: str, body: bytes | None = None, *, wait: float = 2.0, last: bool = False) -> Job | None", Grade::Same),
+            ("def send(self, to: str | URL, body: bytes | None = None, *, wait: float = 2.0) -> Job", Grade::Slight),
+            ("def send(self, to, body=None, *, wait=1.0)", Grade::Slight),
+            ("def send(self, to: str, body: bytes | None = None, *, delay: float = 1.0) -> Job | None", Grade::Changed),
+            ("def send(self, to: str, *, body: bytes | None = None, wait: float = 1.0) -> Job | None", Grade::Changed),
+            ("def send(self, to: str, body: bytes, *, wait: float = 1.0) -> Job | None", Grade::Changed),
+            ("def send(self, to: str, body: bytes | None = None, *, wait: float = 1.0, key: str) -> Job | None", Grade::Changed),
+            ("def send(self, first: int = 1, to: str = '', body: bytes | None = None, *, wait: float = 1.0) -> Job | None", Grade::Changed),
+            ("async def send(self, to: str, body: Optional[bytes] = None, *, wait: float = 1.0) -> Union[Job, None]", Grade::Changed),
+            ("def send(self, to: str, body: Optional[bytes] = None, *, wait: float = 1.0) -> Union[Task, None]", Grade::Changed),
+        ] {
+            assert!(grade(old, new) == want, "{new}");
+        }
+        assert!(grade("def get(url, **more)", "def get(url)") == Grade::Changed && grade("def get(url, *, a=1)", "def get(url, **more)") == Grade::Slight);
     }
 
     #[test]

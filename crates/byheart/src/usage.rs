@@ -76,6 +76,8 @@ struct File {
     names: HashMap<String, Made>,
     /// Variables and fields that hold something of the package.
     held: HashMap<String, Made>,
+    /// The names that are taken from the package, each with the path in front.
+    taken: Vec<(String, String)>,
 }
 
 /// A name of the package that the project uses, and where.
@@ -84,7 +86,7 @@ pub struct Used {
     pub name: String,
     pub places: usize,
     pub first: String,
-    /// Whether something is made of it here, with `new`.
+    /// Whether something is made of it here, with `new` or by a call.
     pub made: bool,
     /// The words that stand in the calls: options, fields and values.
     pub words: BTreeSet<String>,
@@ -150,7 +152,7 @@ fn bare(path: &str, code: &str, language: Language) -> String {
 impl File {
     fn new(path: String, code: String, language: Language, called: &str) -> Self {
         let bare = bare(&path, &code, language);
-        let mut out = Self { path, bare, imports: Vec::new(), names: HashMap::new(), held: HashMap::new(), code };
+        let mut out = Self { path, bare, imports: Vec::new(), names: HashMap::new(), held: HashMap::new(), taken: Vec::new(), code };
         if out.code.contains(called) && out.bare.len() == out.code.len() {
             out.import(language, called);
             if !out.names.is_empty() {
@@ -175,6 +177,7 @@ impl File {
                     // A module in small letters holds names, as the package does.
                     let made = if language == Language::Rust && self.bare[at + claim.text.len()..].starts_with("::") { continue } else { Made::By(claim.text.clone()) };
                     self.names.insert(local, made);
+                    self.taken.extend(claim.of.clone().map(|of| (claim.text.clone(), of)));
                 }
                 _ => {}
             }
@@ -497,7 +500,7 @@ impl Usage {
                 here.insert(name.clone());
                 let one = all.entry(name.clone()).or_insert_with(|| Used { name, places: 0, first: format!("{}:{}", file.path, file.line(place.at)), made: false, words: BTreeSet::new(), near: BTreeSet::new() });
                 one.places += 1;
-                one.made |= file.bare[..place.from].trim_end().ends_with("new");
+                one.made |= if language == Language::Python { place.call } else { file.bare[..place.from].trim_end().ends_with("new") };
                 if one.places <= WORDY {
                     let (from, to) = file.span(&place);
                     one.words.extend(WORD.find_iter(&file.bare[from..to]).map(|word| word.as_str().to_owned()));
@@ -508,6 +511,15 @@ impl Usage {
             }
         }
         all.into_values().collect()
+    }
+
+    /// The paths that each imported name is taken from.
+    pub fn taken(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        self.files.iter().flat_map(|file| &file.taken).for_each(|(name, of)| {
+            out.entry(name.clone()).or_default().insert(of.clone());
+        });
+        out
     }
 
     /// The names of the package that the project imports, those in most files

@@ -11,12 +11,14 @@ use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
 use crate::changed::mention;
+use crate::calls::Misfit;
 use crate::cargo::{Dep, Lock, deps, manifest, plainly, registry};
-use crate::claim::{Class, Language, claims, language, package};
+use crate::claim::{Class, Language, claims, comes_with_python, language, package};
 use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, left_out, names, near, plain};
 use crate::origin::{Traced, declared, holds};
-use crate::own::above;
-use crate::python::paths as python;
+use crate::own::{above, owns};
+use crate::python::{calls, paths as python};
+use crate::rust::members::{self, Around};
 use crate::rust::paths::{End, Paths, paths};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,13 +99,16 @@ impl Installed {
                 if language == Language::Rust {
                     return self.path(item, of);
                 }
-                if language == Language::Python && let Some(modules) = self.modules(item, of) {
+                if language == Language::Python && let Some(modules) = self.modules(&item.file, of) {
                     return match modules.end(of, &claim.text) {
                         python::End::Open => Verdict::Holds(of.to_owned()),
                         // Who writes it below `try` or `if` knows that it may not be there.
                         python::End::Closed(why) if !std::fs::read_to_string(self.repo.join(&item.file)).is_ok_and(|code| guarded(&code, of)) => Verdict::Missing(why),
                         _ => Verdict::Open,
                     };
+                }
+                if language == Language::Python && comes_with_python(of.split('.').next().unwrap_or(of)) {
+                    return Verdict::Open;
                 }
                 let name = match language {
                     Language::Script => package(of).unwrap_or(of),
@@ -173,14 +178,46 @@ impl Installed {
     fn route(&self, item: &Traced, of: &str) -> Option<(Rc<Paths>, Vec<String>)> {
         let mut parts = of.split("::");
         let name = parts.next()?;
-        let folder = self.repo.join(&item.file).parent()?.to_path_buf();
-        let krate = self.crates.borrow_mut().entry((folder, name.to_owned())).or_insert_with_key(|(folder, name)| paths(folder, name).map(Rc::new)).clone()?;
-        Some((krate, parts.map(str::to_owned).chain([item.claim.text.clone()]).collect()))
+        Some((self.krate(&item.file, name)?, parts.map(str::to_owned).chain([item.claim.text.clone()]).collect()))
+    }
+
+    /// The crate that code in a file finds under a name.
+    fn krate(&self, file: &str, name: &str) -> Option<Rc<Paths>> {
+        let folder = self.repo.join(file).parent()?.to_path_buf();
+        self.crates.borrow_mut().entry((folder, name.to_owned())).or_insert_with_key(|(folder, name)| paths(folder, name).map(Rc::new)).clone()
+    }
+
+    /// The calls in a file that do not fit what is installed, on the lines that
+    /// are `wanted`. Those of JavaScript are left to its compiler.
+    pub fn misfits(&self, file: &str, wanted: &dyn Fn(usize) -> bool) -> Vec<Misfit> {
+        let Ok(code) = std::fs::read_to_string(self.repo.join(file)) else { return Vec::new() };
+        let found = match language(file) {
+            Some(Language::Python) => calls::unfit(&code, &|module| self.modules(file, module).filter(|_| !owns(&self.repo, Language::Python, module, file)), wanted),
+            Some(Language::Rust) => {
+                let texts = std::cell::OnceCell::new();
+                let around = Around {
+                    open: &|name| if owns(&self.repo, Language::Rust, name, file) { None } else { self.krate(file, name) },
+                    has: &|pattern| {
+                        let pattern = Regex::new(pattern).expect("a valid pattern");
+                        texts.get_or_init(|| self.sources(file)).iter().any(|text: &String| pattern.is_match(text))
+                    },
+                };
+                members::unfit(&code, &around, wanted)
+            }
+            _ => Vec::new(),
+        };
+        found.into_iter().map(|one| Misfit { file: file.to_owned(), line: one.line, name: one.name, why: one.why, subagent: None }).collect()
+    }
+
+    /// The Rust code of the project around a file.
+    fn sources(&self, file: &str) -> Vec<String> {
+        let top = above(&self.repo, file).filter(|dir| dir.join("Cargo.toml").is_file()).last().unwrap_or_else(|| self.repo.clone());
+        WalkBuilder::new(top).filter_entry(|entry| entry.file_name() != "target").build().filter_map(Result::ok).map(|entry| entry.into_path()).filter(|path| path.extension().is_some_and(|end| end == "rs")).filter_map(|path| std::fs::read_to_string(path).ok()).collect()
     }
 
     /// The installed package that a Python path starts in.
-    fn modules(&self, item: &Traced, of: &str) -> Option<Rc<python::Paths>> {
-        let folder = self.repo.join(&item.file).parent()?.to_path_buf();
+    fn modules(&self, file: &str, of: &str) -> Option<Rc<python::Paths>> {
+        let folder = self.repo.join(file).parent()?.to_path_buf();
         let first = of.split('.').next()?.to_owned();
         self.modules.borrow_mut().entry((folder, first)).or_insert_with_key(|(folder, first)| python::paths(folder, first).map(Rc::new)).clone()
     }
@@ -201,7 +238,7 @@ impl Installed {
             return krate.hint(of.split("::").next()?, &path, at).or_else(|| mention(&krate.dir(), &path[at]).map(|line| format!("Its changelog says: {line}")));
         }
         if let (Class::Symbol, Some(of), Some(Language::Python)) = (item.claim.class, item.claim.of.as_deref(), language(&item.file)) {
-            return self.modules(item, of)?.hint(of, &item.claim.text);
+            return self.modules(&item.file, of)?.hint(of, &item.claim.text);
         }
         let of = item.claim.of.as_deref().filter(|_| matches!(item.claim.class, Class::Symbol | Class::Entry) && language(&item.file) == Some(Language::Script))?;
         let name = package(of).unwrap_or(of);

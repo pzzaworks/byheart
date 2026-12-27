@@ -8,7 +8,7 @@ use regex::Regex;
 use crate::comments::Plain;
 
 static USE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::)?([^;]*);").expect("a valid pattern"));
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:r#)?[A-Za-z_]\w*|[{},*]").expect("a valid pattern"));
+static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$?(?:r#)?[A-Za-z_]\w*|[{},*]").expect("a valid pattern"));
 static INLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+").expect("a valid pattern"));
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z_]\w*").expect("a valid pattern"));
 /// Names that come from above the file, which nobody sees in it.
@@ -44,7 +44,9 @@ pub fn used(plain: &Plain) -> Vec<Written> {
         let mut told = false;
         let mut end = |path: &[(String, usize)], told: &mut bool, called: Option<String>| {
             let named: Vec<&(String, usize)> = path.iter().filter(|(word, _)| word != "self" || path[0].0 == "self").collect();
-            if let (false, Some(first), Some(last)) = (*told, named.first(), named.last()) {
+            // What a macro fills in may be any name.
+            let open = named.iter().any(|(word, _)| word.starts_with('$'));
+            if let (false, Some(first), Some(last)) = (*told || open, named.first(), named.last()) {
                 out.push(Written { path: named.iter().map(|(word, _)| word.clone()).collect(), from: first.1, at: last.1, called: called.or_else(|| Some(last.0.clone())) });
             }
             *told = true;
@@ -123,7 +125,7 @@ mod tests {
 
     #[test]
     fn every_path_of_a_use_is_told_whole() {
-        let code = "use a::{self, b::{C as D, E}, f::*};\npub use g::H;\nuse alone;\n// use not::This;\nlet x = \"\nuse not::That;\n\";\nuse ::i::{j::K, l::{M,}, N, o::{*},};\nuse self::o::P;\n";
+        let code = "use a::{self, b::{C as D, E}, f::*};\npub use g::H;\nuse alone;\n// use not::This;\nlet x = \"\nuse not::That;\n\";\nuse ::i::{j::K, l::{M,}, N, o::{*},};\nuse self::o::P;\nuse q::$name;\nuse $crate::r::{S, T};\n";
         let found = used(&read(code, Language::Rust, Tags::None));
         assert_eq!(said(&found), ["a", "a::b::C", "a::b::E", "a::f", "g::H", "alone", "i::j::K", "i::l::M", "i::N", "i::o", "self::o::P"]);
         assert_eq!(found.iter().map(|one| one.called.as_deref().unwrap()).collect::<Vec<_>>(), ["a", "D", "E", "*", "H", "alone", "K", "M", "N", "*", "P"]);

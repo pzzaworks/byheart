@@ -5,6 +5,7 @@ mod calls;
 pub mod expand;
 mod facts;
 pub mod gates;
+pub mod members;
 mod names;
 pub mod paths;
 mod print;

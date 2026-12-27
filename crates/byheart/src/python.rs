@@ -2,8 +2,10 @@
 //! the paths that code can import. It reads files and runs nothing.
 
 mod builtins;
+pub mod calls;
 mod docs;
 mod marker;
+mod older;
 pub mod paths;
 mod print;
 mod read;
@@ -18,13 +20,16 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::answer::{BODY, Block, LINES, Line, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional, said, wide};
+use crate::changed::{Said, Told, Version};
 use crate::guides::{self, Document};
 use crate::show::{Measure, SENTENCE};
-use crate::claim::Language;
+use crate::claim::{Language, comes_with_python};
 use crate::usage::Usage;
 use docs::Doc;
 use read::{Def, Item, Node, Role};
-use site::{Asked, Dist, Env, plainly};
+pub use older::Kept;
+pub use site::plainly;
+use site::{Asked, Dist, Env};
 use world::{Reach, Spot, Target, World, hidden, mentions};
 
 const ENOUGH: &str = "\n// Read just now from the files of the installed version. This is enough to write the code, so write it. Open the source for one question that is still open, not to confirm this.\n";
@@ -57,6 +62,8 @@ pub struct Reader {
     /// The folder that its files are told from.
     base: PathBuf,
     folder: PathBuf,
+    /// The modules that the project takes each name from.
+    taken: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// A declaration, and what else is to be said about it.
@@ -160,6 +167,45 @@ pub fn open(folder: &Path, asked: &str) -> Found {
     Found::No(known)
 }
 
+/// A module that comes with Python, such as `asyncio`.
+pub fn itself(folder: &Path, asked: &str) -> anyhow::Result<Option<Box<Reader>>> {
+    let known = comes_with_python(asked.split('.').next().unwrap_or(asked));
+    let Some(env) = site::itself(folder) else {
+        anyhow::ensure!(!known, "{asked} comes with Python, and there is none to read it from: the environment of this folder does not lead to one, and there is no such python3 on the PATH");
+        return Ok(None);
+    };
+    let (major, minor) = env.version;
+    let choice = within(&env, asked);
+    anyhow::ensure!(choice.is_some() || !known, "{asked} comes with Python, but Python {major}.{minor} has no source of it to read: it is compiled, or not a part of this version or system");
+    Ok(choice.map(|choice| Box::new(Reader::new(folder, env, choice, Vec::new()))))
+}
+
+/// Whether a project is one of Python, or at least none of another language.
+pub fn fits(folder: &Path) -> bool {
+    !site::environments(folder).is_empty() || !folder.ancestors().any(|dir| dir.join("package.json").is_file() || dir.join("Cargo.toml").is_file())
+}
+
+/// An older version of a package. What is kept has to outlive its reader.
+type Older = (Reader, Option<Kept>);
+
+/// A package as the project has it, and an older version of it, which is missing
+/// where this machine no longer has one.
+pub fn both(folder: &Path, asked: &str, version: &str) -> Option<(Reader, Option<Older>)> {
+    let envs = site::environments(folder);
+    let first = envs.iter().position(|env| within(env, asked).is_some())?;
+    let read = |env: Env| within(&env, asked).map(|choice| Reader::new(folder, env, choice, Vec::new()));
+    let name = envs[first].dists().get(*within(&envs[first], asked)?.dists.first()?)?.title();
+    let other = envs.iter().position(|env| env.dist(&name).is_some_and(|dist| dist.version == version));
+    let kept = if other.is_none() { older::kept(&name, version) } else { None };
+    let beside = kept.as_ref().map(|kept| envs[first].beside(&kept.site));
+    let mut envs: Vec<Option<Env>> = envs.into_iter().map(Some).collect();
+    let older = beside.or_else(|| envs[other.filter(|at| *at != first)?].take()).and_then(read);
+    let mut new = read(envs[first].take()?)?;
+    let taken = new.usage().taken();
+    new.taken.clone_from(&taken);
+    Some((new, older.map(|old| (Reader { taken, ..old }, kept))))
+}
+
 /// Whose turn it is when others have a package of the same name.
 pub enum Turn {
     /// This one, with what to say of the others.
@@ -203,6 +249,11 @@ pub fn asks(folder: &Path, asked: &str) -> Option<bool> {
     site::environments(folder).iter().find_map(|env| within(env, asked).map(|choice| choice.dists.iter().any(|at| wanted.iter().any(|one| one.name == plainly(&env.dists()[*at].name)))))
 }
 
+/// The version of a package that is installed here.
+pub fn version(folder: &Path, asked: &str) -> Option<String> {
+    site::environments(folder).iter().find_map(|env| within(env, asked).and_then(|choice| Some(env.dists().get(*choice.dists.first()?)?.version.clone())))
+}
+
 /// The packages that the project of a folder asks for, with their versions.
 pub fn versions(folder: &Path) -> BTreeMap<String, String> {
     let wanted = site::asked(folder);
@@ -211,6 +262,43 @@ pub fn versions(folder: &Path) -> BTreeMap<String, String> {
     }
     let envs = site::environments(folder);
     wanted.iter().filter_map(|one| envs.iter().find_map(|env| env.dist(&one.name))).map(|dist| (dist.title(), dist.version.clone())).collect()
+}
+
+impl Version for Reader {
+    fn number(&self) -> String {
+        self.dist().map(|dist| dist.version.clone()).unwrap_or_default()
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.world.unit(&self.tops[0]).and_then(|unit| unit.dirs.first().cloned()).unwrap_or_else(|| self.base.clone())
+    }
+
+    fn told(&mut self, want: &str) -> Told {
+        let (first, name) = (want.split('.').next().unwrap_or(want), last(want));
+        // It may still be there, but not where this code takes it from.
+        if let Some(modules) = self.taken.get(first)
+            && !modules.is_empty()
+            && modules.iter().all(|module| matches!(paths::end(&self.world, module, first), paths::End::Closed(_)))
+        {
+            let now = self.search(first).into_iter().find(|spot| self.path(spot).is_some()).map(|spot| self.import(&spot));
+            return Told::Gone(now.map_or_else(|| close(&self.world.public(&self.tops[0]), first), |line| vec![line]));
+        }
+        let hit = self.find(want);
+        let within = want.rsplit_once('.').and_then(|(owner, _)| self.quick(owner));
+        if hit.missing || !want.contains('.') && hit.shown.iter().filter_map(|one| one.spot.as_ref()).any(|spot| spot.path.len() > 1) {
+            // This is said of all that was not read in full.
+            if hit.missing && hit.head.contains("may be there") {
+                return Told::Unsure;
+            }
+            return Told::Gone(close(&within.map_or_else(|| self.world.public(&self.tops[0]), |class| self.member_names(&class)), name));
+        }
+        if hit.head.contains("NOT USABLE YET") {
+            return Told::Unsure;
+        }
+        let outdated = hit.shown.iter().flat_map(|one| &one.before).find_map(|line| line.trim_start_matches("// ").strip_prefix("deprecated").map(|rest| format!("deprecated{rest}")));
+        let own: Option<Vec<Vec<Vec<String>>>> = hit.shown.iter().filter_map(|one| one.spot.as_ref()).map(|spot| self.forms(spot)).collect();
+        own.map_or(Told::Unsure, |own| Told::Said(Said { own: own.concat(), outdated, ..Said::default() }))
+    }
 }
 
 /// Some names in a row, not too many.
@@ -234,10 +322,10 @@ impl Reader {
         let place = world.unit(&choice.tops[0]).and_then(|unit| unit.sides.first().map(|side| side.file.clone()).or_else(|| unit.compiled.clone()).or_else(|| unit.dirs.first().cloned()));
         // An editable install is told from its own folder.
         let base = world.env.paths.iter().filter(|dir| place.as_ref().is_some_and(|place| place.starts_with(dir))).max_by_key(|dir| dir.components().count()).cloned().or_else(|| place.as_ref().and_then(|place| place.parent()?.parent().map(Path::to_path_buf))).unwrap_or_else(|| world.env.sites[0].clone());
-        Self { world, dists: choice.dists, tops: choice.tops, inside: choice.inside, asked, base, folder: folder.to_path_buf() }
+        Self { world, dists: choice.dists, tops: choice.tops, inside: choice.inside, asked, base, folder: folder.to_path_buf(), taken: BTreeMap::new() }
     }
 
-    fn usage(&self) -> Usage {
+    pub fn usage(&self) -> Usage {
         Usage::of(&self.folder, Language::Python, &self.tops[0])
     }
 
@@ -296,7 +384,7 @@ impl Reader {
             about.push(format!("guides: {}", guides.join(", ")));
         }
         let about = if about.is_empty() { String::new() } else { format!("  ({})", about.join("; ")) };
-        let version = self.dist().map(|dist| dist.version.clone()).filter(|version| !version.is_empty()).unwrap_or_else(|| "without a version".into());
+        let version = self.dist().map(|dist| dist.version.clone()).filter(|version| !version.is_empty()).unwrap_or_else(|| if env.is_python() { format!("of Python {}.{}", env.version.0, env.version.1) } else { "without a version".into() });
         let mut out = format!("{} {version}{about}\n", self.name());
         out.push_str(&format!("Files are seen from {}\n", self.base.display()));
         if plainly(&self.name()) != plainly(&self.tops[0]) || self.name().to_lowercase() != self.tops[0].to_lowercase() && self.name().replace(['-', '.'], "_").to_lowercase() != self.tops[0].to_lowercase() {
@@ -1120,6 +1208,48 @@ impl Reader {
         let name = if spot.path.len() > 1 { spot.called() } else { item.name.clone() };
         out.block = Block { rest: format!("ask for what it has by name, as in `byheart look {} {name}.<name>`", self.tops[0]), name, doc: doc.about, lines };
         out
+    }
+
+    /// What a caller has to know of a declaration: how it is called, and of a
+    /// class how one is made. Each form stands for itself. None when that is
+    /// said where it cannot be read.
+    fn forms(&self, spot: &Spot) -> Option<Vec<Vec<String>>> {
+        let calls = |spot: &Spot| {
+            let many = spot.defs().iter().any(|def| def.overload);
+            spot.defs().iter().filter(|def| !many || def.overload).map(|def| print::short(def, &Doc::default()).text).collect::<Vec<String>>()
+        };
+        Some(match &spot.item().node {
+            Node::Function(_) => calls(spot).into_iter().map(|line| vec![line]).collect(),
+            Node::Class(_) => {
+
+                let way = ["__init__", "__new__"].iter().filter_map(|way| self.world.member(spot, way)).find(|way| !way.unit.native && !way.defs().is_empty());
+                let sort = self.sort(spot);
+                let own = way.as_ref().and_then(Spot::owner).is_some_and(|owner| owner == *spot);
+                let mut out = vec![format!("class {}{}:", spot.item().name, if sort == Sort::Typed { "(TypedDict)" } else { "" })];
+                if matches!(sort, Sort::Data | Sort::Tuple | Sort::Typed) && !own {
+                    let mut lines = Vec::new();
+                    self.class(spot, &Doc::default(), true, &mut lines, &mut Shown::default());
+                    let fields = lines.iter().filter(|line| !line.name.is_empty()).map(|line| line.text.trim()).take_while(|text| !text.contains("def "));
+                    if sort == Sort::Typed {
+                        out.extend(fields.map(|field| format!("  {field}")));
+                    } else {
+                        let given = fields.map(|field| match field.split_once(" = ") {
+                            Some((field, text)) if print::needed(text) => field.to_owned(),
+                            Some((field, _)) => format!("{field} = ..."),
+                            None => field.to_owned(),
+                        });
+                        out.push(format!("  def __init__(self, *, {}) -> None", given.collect::<Vec<_>>().join(", ")));
+                    }
+                } else if let Some(way) = way {
+                    out.extend(calls(&way).into_iter().map(|line| format!("  {}", line.replacen("def __new__(", "def __init__(", 1))));
+                } else if !self.world.class_gaps(spot, "__init__").is_empty() {
+                    return None;
+                }
+                vec![out]
+            }
+            Node::Value(value) => vec![vec![value.kind.as_ref().map_or_else(|| spot.item().name.clone(), |kind| format!("{}: {}", spot.item().name, kind.text))]],
+            Node::Alias(_) | Node::Import { .. } => Vec::new(),
+        })
     }
 
     /// The source of a short function, without its docstring and comments.

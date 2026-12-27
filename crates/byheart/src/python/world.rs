@@ -123,7 +123,7 @@ impl Spot {
     }
 
     /// Its own members of this name.
-    fn inner(&self, name: &str) -> Vec<Self> {
+    pub fn inner(&self, name: &str) -> Vec<Self> {
         let Some(class) = self.class() else { return Vec::new() };
         let at = |found: &Item| class.scope.items.iter().chain(&class.sets).position(|item| std::ptr::eq(item, found));
         let set = class.sets.iter().find(|item| item.name == name);
@@ -153,7 +153,7 @@ pub fn hidden(path: &str) -> bool {
 }
 
 /// The module that `from ..x import y` names.
-fn absolute(unit: &Unit, module: &str) -> String {
+pub fn absolute(unit: &Unit, module: &str) -> String {
     let dots = module.len() - module.trim_start_matches('.').len();
     if dots == 0 {
         return module.to_owned();
@@ -631,7 +631,7 @@ impl World {
     }
 
     /// The same class as it is in the other branches of a condition.
-    fn others(&self, class: &Spot) -> Vec<Spot> {
+    pub fn others(&self, class: &Spot) -> Vec<Spot> {
         if class.path.len() != 1 || class.unit.native {
             return Vec::new();
         }

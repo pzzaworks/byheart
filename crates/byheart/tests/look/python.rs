@@ -6,7 +6,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use super::common::{byheart, write};
+use super::common::{byheart, log, log_of, write, wrote};
 use super::has;
 
 const SITE: &str = ".venv/lib/python3.13/site-packages";
@@ -56,6 +56,14 @@ impl Den {
         let (code, out, error) = self.look_in("", args);
         assert_eq!(code, 0, "{out}\n{error}");
         out
+    }
+
+    /// What an agent hears right after it wrote this into the project.
+    fn told(&self, code: &str) -> String {
+        let root = self.repo.path().canonicalize().unwrap();
+        let file = write(&root, "app/main.py", code);
+        let input = json!({ "hook_event_name": "PostToolUse", "session_id": "one", "cwd": root, "tool_name": "Write", "tool_input": { "file_path": file, "content": code }, "tool_response": {} });
+        String::from_utf8(byheart(self.home.path(), &root, &["nudge", "--agent", "claude"], &input.to_string()).stdout).unwrap()
     }
 
     /// The same for what is not all there.
@@ -397,21 +405,169 @@ fn a_wrong_import_is_told_right_after_the_edit() {
         ("tiny/core.py", "class Pool: ...\nclass Limits: ...\n"),
         ("tiny/late.py", "def __getattr__(name):\n    return make(name)\n"),
     ]);
-    let root = den.repo.path().canonicalize().unwrap();
-    let told = |code: &str| {
-        let file = write(&root, "app/main.py", code);
-        let input = json!({ "hook_event_name": "PostToolUse", "session_id": "one", "cwd": root, "tool_name": "Write", "tool_input": { "file_path": file, "content": code }, "tool_response": {} });
-        String::from_utf8(byheart(den.home.path(), &root, &["nudge", "--agent", "claude"], &input.to_string()).stdout).unwrap()
-    };
-    has(&told("from tiny import Limits\n"), &["tiny has no `Limits`", "It is in `tiny.core`"]);
-    has(&told("from tiny import Pools\n"), &["tiny has no `Pools`", "tiny has `Pool`"]);
-    has(&told("from tiny.pools import Pool\n"), &["there is no module `tiny.pools`"]);
+    has(&den.told("from tiny import Limits\n"), &["tiny has no `Limits`", "It is in `tiny.core`"]);
+    has(&den.told("from tiny import Pools\n"), &["tiny has no `Pools`", "tiny has `Pool`"]);
+    has(&den.told("from tiny.pools import Pool\n"), &["there is no module `tiny.pools`"]);
     for fine in [
         "from tiny import Pool, core\nfrom tiny.core import Limits\nfrom tiny.core import __doc__\n",
         "from tiny.late import anything\n",
         "try:\n    from tiny import Limits\nexcept ImportError:\n    from tiny.core import Limits\n",
         "from .tiny import Nothing\nfrom main import helper\n",
     ] {
-        assert_eq!(told(fine), "", "{fine}");
+        assert_eq!(den.told(fine), "", "{fine}");
     }
+}
+
+/// A package whose calls can be checked, and some that cannot.
+fn calls() -> Den {
+    let den = Den::new("\"tiny>=2\"");
+    den.has("tiny", "2.0.0", "", &[
+        ("tiny/__init__.py", "from .core import Pool, fetch, Point, Pair\nfrom . import odd\ntry:\n    from .core import fast\nexcept ImportError:\n    fast = None\n"),
+        (
+            "tiny/core.py",
+            "import functools\nfrom dataclasses import dataclass, field\nfrom typing import NamedTuple, overload\n\nclass Base:\n    def __init__(self, url, *, timeout=5): ...\n    def send(self, body, retry=False): ...\n\nclass Pool(Base):\n    def get(self, path, *, params=None): ...\n    @property\n    def maker(self): ...\n\n\
+@functools.lru_cache\ndef fetch(url, *, headers=None): ...\n\ndef fast(size): ...\n\n@dataclass(frozen=True)\nclass Point:\n    x: int\n    y: int = field(default=0)\n\nclass Pair(NamedTuple):\n    left: int\n    right: int\n",
+        ),
+        (
+            "tiny/odd.py",
+            "from .wrap import changed\nfrom .gone import Lost\n\ndef loose(url, **options): ...\n\n@changed\ndef wrapped(url): ...\n\nclass Meta(type): ...\nclass Made(metaclass=Meta):\n    def __init__(self, url): ...\nclass Child(Lost):\n    def __init__(self, url): ...\n\n\
+class Shifty:\n    def __init__(self, url):\n        self.send = url.send\n    def send(self, body): ...\n    def __getattr__(self, name): ...\n\nif FAST:\n    def either(a): ...\nelse:\n    def either(b): ...\n\ndef patched(url): ...\npatched = changed(patched)\n",
+        ),
+        ("tiny/wrap.py", "def changed(of): ...\n"),
+    ]);
+    den
+}
+
+#[test]
+fn an_argument_that_nothing_takes_is_told_right_after_the_edit() {
+    let den = calls();
+    has(&den.told("import tiny\n\ntiny.Pool(\n    'x',\n    time_out=5,\n)\n"), &["These calls do not fit the installed packages", "- tiny.Pool in app/main.py:5: it takes no argument `time_out`. Close: `timeout`"]);
+    has(&den.told("from tiny import fetch\nfetch('x', header={})\n"), &["- fetch in app/main.py:2", "Close: `headers`"]);
+    has(&den.told("from tiny import fetch as load\nload('x', zzz={})\n"), &["- load in", "It takes `headers`, `url`"]);
+    has(&den.told("import tiny.core as c\nc.Point(x=1, z=2)\nc.Pair(left=1, up=2)\n"), &["- c.Point in app/main.py:2: it takes no argument `z`", "- c.Pair in app/main.py:3: it takes no argument `up`"]);
+    has(&den.told("from tiny import Pool\n\ndef run():\n    pool = Pool('x')\n    pool.get('/', param={})\n    pool.send(1, retries=True)\n"), &["- pool.get in app/main.py:5: it takes no argument `param`. Close: `params`", "- pool.send in app/main.py:6"]);
+    // One of the two that it may be is only there without the package it needs.
+    has(&den.told("from tiny import fast\nfast(sizes=1)\n"), &["Close: `size`"]);
+    let root = den.repo.path().canonicalize().unwrap();
+    log(&log_of(den.home.path(), &root, "one"), &root, 0, &json!({}), &[wrote(&root.join("app/main.py"))]);
+    let check = byheart(den.home.path(), &root, &["check"], "");
+    assert_eq!(String::from_utf8(check.stdout).unwrap(), "app/main.py:2: fast: it takes no argument `sizes`. Close: `size`\n");
+}
+
+#[test]
+fn a_call_is_only_told_when_it_is_certain() {
+    let den = calls();
+    for fine in [
+        "from tiny import Pool, fetch, Point\nPool('x', timeout=1)\nfetch(url='x', headers={})\nPoint(x=1, y=2)\npool = Pool(url='x')\npool.get(path='/', params={})\n",
+        "from tiny import fetch\nfetch('x', **more)\nfetch('x', zzz=1, **more)\n",
+        "from tiny import odd\nodd.loose('x', zzz=1)\nodd.wrapped('x', zzz=1)\nodd.Made('x', zzz=1)\nodd.Child('x', zzz=1)\nodd.either(b=1)\nodd.patched('x', zzz=1)\n",
+        "from tiny import odd\nit = odd.Shifty('x')\nit.send(1, zzz=1)\nit.other(zzz=1)\n",
+        "from tiny import Pool\npool = Pool('x')\npool.maker(zzz=1)\npool.unknown(zzz=1)\n",
+        // The name may be something else by then.
+        "from tiny import fetch\nfetch = wrap(fetch)\nfetch('x', zzz=1)\n",
+        "from tiny import fetch\n\ndef run(fetch):\n    fetch(zzz=1)\n",
+        "from tiny import Pool\npool = Pool('x')\npool = other()\npool.get('/', zzz=1)\n",
+        "from tiny import Pool\npool = Pool('x')\npool.get = fake\npool.get('/', zzz=1)\n",
+        "from tiny import Pool\npool = Pool('x')\n\ndef run():\n    pool.get('/', zzz=1)\n",
+        "from tiny import fetch\nfrom helpers import *\nfetch('x', zzz=1)\n",
+        "import tiny\n\ndef test(monkeypatch):\n    monkeypatch.setattr(tiny, 'fetch', fake)\n    tiny.fetch(zzz=1)\n",
+        // Whoever writes this knows that it may fail.
+        "import pytest\nfrom tiny import fetch\nwith pytest.raises(TypeError):\n    fetch('x', zzz=1)\n",
+        "from tiny import fetch\ntry:\n    fetch('x', zzz=1)\nexcept TypeError:\n    fetch('x')\n",
+        "import tiny\nif tiny.__version__ < '2':\n    tiny.fetch('x', zzz=1)\n",
+        "from tiny import fetch\nfetch('x', zzz=1)  # type: ignore[call-arg]\n",
+        "from .tiny import fetch\nfetch('x', zzz=1)\n",
+    ] {
+        assert_eq!(den.told(fine), "", "{fine}");
+    }
+}
+
+#[test]
+fn a_model_takes_its_fields() {
+    let den = Den::new("\"pydantic>=2\"");
+    den.has("pydantic", "2.0.0", "", &[
+        ("pydantic/__init__.py", "from .main import BaseModel\n"),
+        ("pydantic/main.py", "class ModelMetaclass(type): ...\nclass BaseModel(metaclass=ModelMetaclass):\n    def __init__(self, /, **data): ...\n"),
+    ]);
+    den.has("shop", "1.0.0", "", &[("shop/__init__.py", "from pydantic import BaseModel\n\nclass Item(BaseModel):\n    name: str\n    price: float = Field(alias='cost')\n\nclass Sale(Item):\n    share: int = 0\n\nclass Open(BaseModel):\n    model_config = {'extra': 'allow'}\n    name: str\n")]);
+    has(&den.told("from shop import Sale\nSale(name='a', cost=1, shares=2)\n"), &["it takes no argument `shares`. Close: `share`"]);
+    for fine in ["from shop import Sale\nSale(name='a', cost=1, share=2)\n", "from shop import Open\nOpen(name='a', zzz=1)\n"] {
+        assert_eq!(den.told(fine), "", "{fine}");
+    }
+}
+
+/// A Python with a few modules, in a folder of its own.
+fn python(root: &Path) -> PathBuf {
+    let lib = root.join("lib/python3.13");
+    for (path, text) in [
+        ("os.py", "import sys\n\ndef getcwd() -> str: ...\n"),
+        ("asyncio/__init__.py", "import sys\nfrom .tasks import *\n\n__all__ = tasks.__all__\n\nif sys.platform == 'win32':\n    from .windows import *\n    __all__ += windows.__all__\n"),
+        ("asyncio/tasks.py", "__all__ = ('gather', 'sleep')\n\ndef gather(*coros_or_futures, return_exceptions=False):\n    \"\"\"Return a future aggregating results.\"\"\"\n\nasync def sleep(delay, result=None):\n    \"\"\"Coroutine that completes after a given time.\"\"\"\n"),
+        ("asyncio/windows.py", "__all__ = ('ProactorPolicy',)\n\nclass ProactorPolicy:\n    pass\n"),
+        ("signal.py", "import _signal\nfrom enum import IntEnum\n\nIntEnum._convert_('Signals', __name__, lambda name: name.isupper())\n\ndef strsignal(number): ...\n"),
+        ("socket.py", "import _socket\nfrom _socket import *\n\ndef create_server(address): ...\n"),
+        ("shutil.py", "import sys\n\ndef copy(src, dst, *, follow_symlinks=True): ...\n\nif sys.platform == 'win32':\n    def drives(): ...\n"),
+        ("distutils/__init__.py", ""),
+    ] {
+        write(&lib, path, text);
+    }
+    write(root, "bin/python3.13", "")
+}
+
+#[test]
+fn what_comes_with_python_is_read_from_the_python_of_the_environment() {
+    let den = tiny();
+    let bin = python(&den.repo.path().join("python"));
+    den.file(".venv/pyvenv.cfg", &format!("home = {}\nversion = 3.13.1\n", bin.parent().unwrap().display()));
+    let said = den.look(&["asyncio", "gather"]);
+    for want in ["asyncio of Python 3.13\n", "## gather  from asyncio import gather\nasyncio/tasks.py:3\n", "def gather(*coros_or_futures, return_exceptions=False)"] {
+        assert!(said.contains(want), "no `{want}` in\n{said}");
+    }
+    assert!(den.look(&["asyncio.sleep"]).contains("async def sleep(delay, result=None)"));
+    assert!(den.look(&["asyncio"]).contains("functions: gather, sleep"));
+    assert!(den.lacks(&["asyncio", "gathr"]).contains("gather"));
+    assert!(den.lacks(&["math", "sqrt"]).contains("math comes with Python, but Python 3.13 has no source of it to read"));
+    // A name that nobody has is no part of Python.
+    assert!(den.lacks(&["nothere"]).contains("nothere is not installed"));
+
+    let told = den.told("from asyncio import gathr, sleep\nfrom asyncio.task import gather\nfrom shutil import copyfiles\nimport shutil\nshutil.copy('a', 'b', follow_symlink=True)\n");
+    for want in ["asyncio has no `gathr`. asyncio has `gather`", "there is no module `asyncio.task`. It is in `asyncio.tasks`", "shutil has no `copyfiles`", "it takes no argument `follow_symlink`. Close: `follow_symlinks`"] {
+        assert!(told.contains(want), "no `{want}` in\n{told}");
+    }
+    for right in [
+        "from asyncio import gather\nfrom shutil import copy\nfrom os import getcwd\n",
+        // Only there on another system.
+        "from asyncio import ProactorPolicy\nfrom shutil import drives\nfrom winreg import OpenKey\nfrom distutils.core import setup\n",
+        // Made while the program runs, or compiled.
+        "from signal import SIGTERM\nfrom socket import AF_INET\nfrom math import sqroot\nfrom time import tme\n",
+        // Another version of Python may have it.
+        "try:\n    from asyncio import TaskGroup\nexcept ImportError:\n    TaskGroup = None\n",
+    ] {
+        assert_eq!(den.told(right), "", "{right}");
+    }
+    // The project may have a module of this name.
+    den.file("app/shutil.py", "def copyfiles(): ...\n");
+    assert_eq!(den.told("from shutil import copyfiles\n"), "");
+}
+
+#[test]
+fn without_an_environment_the_python_on_the_path_is_read() {
+    let den = Den::new("");
+    let bin = python(&den.repo.path().join("python"));
+    let look = |repo: &Path, path: &str, name: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_byheart")).env_clear().env("HOME", den.home.path()).env("PATH", path).current_dir(repo).args(["look", name, "gather"]).output().unwrap();
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let (empty, bin) = (tempfile::tempdir().unwrap(), bin.parent().unwrap().display().to_string());
+    // Nothing is started: this one could not even be.
+    assert!(look(empty.path(), &bin, "asyncio").contains("there is none to read it from"), "the file has another name");
+    write(&den.repo.path().join("python"), "bin/python3", "");
+    assert!(look(empty.path(), &bin, "asyncio").starts_with("asyncio of Python 3.13\n"));
+    assert!(look(empty.path(), "/nowhere", "asyncio").contains("asyncio comes with Python, and there is none to read it from"));
+    // The environment asks for the same version, and does not say where it is.
+    assert!(look(den.repo.path(), &bin, "asyncio").starts_with("asyncio of Python 3.13\n"));
+    // In a project of another language it is most likely something else.
+    write(empty.path(), "package.json", "{}");
+    assert!(look(empty.path(), &bin, "asyncio").contains("asyncio is not installed"));
+    assert!(look(empty.path(), &bin, "py:asyncio").starts_with("asyncio of Python 3.13\n"));
 }

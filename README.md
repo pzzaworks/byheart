@@ -105,11 +105,11 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Knows which paths load.** An import path that needs a package you do not have is marked, with the name of what is missing.
 - **Three origins.** Every package, imported name, method and version in the written code is *read* (it appeared in a file, a search result or command output), *told* (it was in your prompt or instructions) or *by heart*.
 - **Checks the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path. JavaScript and TypeScript imports are looked up even when the agent had read the name, because it may have read it in an error message.
-- **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too.
+- **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too. In Python, a keyword argument that the called function, class or method does not take is told; in Rust, a function or method that a type of a crate does not have.
 - **Knows what is out of date.** `z.string().email()` still works in Zod 4, and Zod itself says to use `z.email()`. When an agent writes such a thing from memory, it hears what the package says instead.
 - **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first. Methods that no installed package names are only counted: most of them belong to the language.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
-- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on. In Python it goes for every `from package.module import name`.
+- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on. In Python it goes for every `from package.module import name`, from Python's own modules too. A call that does not fit a Python package or a crate is told in the same moment, with the closest real name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
 - **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
 - **Opens links, if you ask.** With `--links`, web addresses written from memory are opened. You hear which ones lead nowhere, and what the others are titled.
@@ -179,7 +179,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module. If two of them share a name, `npm:name`, `crate:name` or `py:name` picks one |
+| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module, and a module of Python itself: `byheart look asyncio gather`. If two of them share a name, `npm:name`, `crate:name` or `py:name` picks one |
 | `byheart changed <package>` | Compares the installed version with the one before, for the names that this project uses. `--from 1.4.0` names the older one. Exits with 1 when something changed, 2 when the two cannot be compared |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
@@ -221,6 +221,8 @@ Real output, shortened. The answer is read from the source on your disk. Nothing
 - **How to make one.** Constructors, builders, `Default`, the functions that return it, and the traits it has.
 
 Functions that stand in the call of a macro are read, too. Build scripts and procedural macros are not run. If one of these may have written a name, the answer says which, and not that the name does not exist. The same goes for a method that comes with a trait of the standard library, such as `map` on an iterator. A crate that is locked but not downloaded cannot be read; `cargo fetch` gets it.
+
+After an edit, the hook tells about `Type::name(...)` and `x.name(...)` when the type is one of a crate and has no such function or method. The type of `x` has to stand in the code, as in `let x: Type` or a parameter, or `x` comes from a function of the type that returns the type itself. Where a trait in scope, `Deref`, a macro or a build script may bring the name, nothing is said.
 
 ### Python packages
 
@@ -265,6 +267,16 @@ Real output, shortened. The answer is read from the files of the environment. No
 - **Types.** Stubs go before the code, from the package itself or from one such as `pandas-stubs`. Docstrings come from the code where the stub has none.
 - **Classes as they are.** Methods from base classes count, also from other packages. Dataclasses, attrs and pydantic models, enums and `TypedDict` are shown with their fields.
 - **Extras.** If a name needs an extra that is not installed, the answer gives the line that adds it.
+- **Python's own modules.** `asyncio`, `pathlib` and the others are read from the Python that the environment belongs to, or from the `python3` on your PATH where there is no environment. Modules that are compiled, such as `math`, have no source to read.
+
+After an edit, the hook also compares the keyword arguments of calls with what is installed:
+
+```text
+These calls do not fit the installed packages:
+- httpx.Client in app/main.py:3: it takes no argument `time_out`. Close: `timeout`
+```
+
+This covers functions, classes with their fields, and methods of a name that was assigned from such a class in the same scope. It speaks only where the called code is certain, and is quiet about `**kwargs`, decorators that may change a signature, and names that are assigned twice.
 
 Python can make names while it runs, with `setattr`, `__getattr__`, a metaclass or a compiled module without stubs. If one of these may have made a name, the answer says which, and not that the name does not exist. A virtual environment that a tool keeps outside of the project is only found when it is active.
 
@@ -287,7 +299,7 @@ Declared as before: FlowProducer, Job, Job.data, Queue.add, Worker.close, Worker
 
 Real output, shortened. A changelog lists everything that changed; this lists what your code will feel, with the place. Lines of the changelog that name something you use come last.
 
-The version before comes from the lock file in your Git history, or from `--from`. Both versions are read from your disk: the older one from `node_modules/.pnpm`, from the caches of npm, Yarn and Bun, or from `~/.cargo`. If it is no longer there, the answer names the command that gets it without touching your project. Only declarations are compared. What a function does can change without them.
+The version before comes from the lock file in your Git history, or from `--from`. Both versions are read from your disk: the older one from `node_modules/.pnpm`, from the caches of npm, Yarn and Bun, from `~/.cargo`, or for a Python package from the caches of uv and pip and from another environment of the project. If it is no longer there, the answer says so, and names a command that gets it without touching your project where there is one. Only declarations are compared. What a function does can change without them.
 
 An agent with the hooks of `byheart init` gets the same comparison after a command that moved a package to a new major version, once per session, and only when it matters to the code.
 
@@ -385,7 +397,7 @@ For an agent without a readable log, have it run `byheart hook --agent <name>` a
 2. **Collect the claims.** Every package, imported name, method and version in the code the agent wrote. An import that is only a sample inside a string is not one. The same goes for the text between tags in JSX, Vue, Svelte and Astro. When a shell command such as `sed -i` or a small script edits a file, an import line counts only when it stands word for word in both the command and the file, and when it surely was not there before: the agent had just seen that part of the file without it, or the command always puts it at the top. Otherwise it may be yours, and Byheart says nothing.
 3. **Find the origin.** A claim is *read* or *told* only when it was there before the code was written. Otherwise it is *by heart*.
 4. **Check the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path, in every file it was written to. In a workspace, packages and lock files are found up to the root of the Git repository, wherever the session began. A version holds when the installed one fits its range. Aliases from `tsconfig.json` or a bundler, and the project's own packages, are not claims.
-5. **Check the calls.** `tsc` from the project, or from your path, reads the files the agent wrote. Only errors about installed packages, on lines the agent wrote, are reported. It also has the last word on imported names: one it does not find is wrong, and one it accepts is right, provided it has read types for that import. Nothing is built and nothing in the project changes.
+5. **Check the calls.** `tsc` from the project, or from your path, reads the files the agent wrote. Only errors about installed packages, on lines the agent wrote, are reported. It also has the last word on imported names: one it does not find is wrong, and one it accepts is right, provided it has read types for that import. Nothing is built and nothing in the project changes. Python and Rust files are read by Byheart itself, which reports a call only where it is certain what is called.
 6. **Ask what is out of date.** The same TypeScript knows which names their package has marked as deprecated. Those the agent wrote from memory are listed with the package's own advice. They work, so `check` does not fail on them, and what the project itself already uses is left out. When calls or deprecated names cannot be checked, the audit says so in one line, with the reason. TypeScript does not read `.vue`, `.svelte` and `.astro` files, so there only the imports are checked.
 
 ## Results
@@ -423,7 +435,7 @@ The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote
 
 Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-`look` reads npm packages with type declarations, the source of Rust crates, and the stubs or the source of Python packages. For an npm package without types it says where a name stands in the code. `byheart changed` compares npm packages and Rust crates. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations, the source of Rust crates, and the stubs or the source of Python packages. For an npm package without types it says where a name stands in the code. `byheart changed` compares npm packages, Rust crates and Python packages. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, in Python and Rust by Byheart itself, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

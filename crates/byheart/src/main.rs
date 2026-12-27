@@ -37,7 +37,7 @@ use agent_sessions::{Action, EventKind, Session, actions, helpers, hook, parse};
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 
-use calls::wrote;
+use calls::{Misfit, wrote};
 use dated::Dated;
 use origin::{Origin, Traced, instructions, relative, writes};
 use claim::Class;
@@ -108,9 +108,9 @@ enum Command {
         names: Vec<String>,
     },
     /// Show what an upgrade of a package changes for the names that this project uses.
-    #[command(after_help = "The older version is read from what npm, pnpm, bun, yarn or Cargo still have on this machine. Exit code: 0 when all is declared as before, 1 when something changed, 2 when the versions cannot be compared.")]
+    #[command(after_help = "The older version is read from what npm, pnpm, bun, yarn, Cargo, uv or pip still have on this machine. Exit code: 0 when all is declared as before, 1 when something changed, 2 when the versions cannot be compared.")]
     Changed {
-        /// A package or a crate that is installed.
+        /// A package or a crate that is installed. `npm:name`, `crate:name` and `py:name` say which one is meant.
         package: String,
         /// The version to compare with. By default the one before, as the lock file in Git has it.
         #[arg(long)]
@@ -507,7 +507,7 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
     let payload: serde_json::Value = serde_json::from_str(payload).context("the hook payload is not JSON")?;
     let Some(session) = hook::moment(agent, &payload) else { return Ok(None) };
     let cwd = session.cwd.clone().unwrap_or_else(|| ".".into()).canonicalize()?;
-    let mut lines = Vec::new();
+    let (mut lines, mut calls) = (Vec::new(), Vec::new());
     let mut upgrades = None;
     for action in just_done(session, &payload, &cwd) {
         if let Action::Shell { command } = &action {
@@ -523,6 +523,8 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
         let mut installed = Installed::new(&repo);
         // The file has the whole import, of which an edit may show one name.
         let code = std::fs::read_to_string(repo.join(&file)).unwrap_or_default();
+        // An edit may only repeat a line, to say where it belongs.
+        let new = |line: usize| wrote(&added, &repo, &file, line) && !wrote(&removed, &repo, &file, line);
         let mut seen = HashSet::new();
         // One wrong path may stand before many names.
         let mut same: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -530,9 +532,7 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
             let item = Traced { claim, file: file.clone(), also: Vec::new(), origin: Origin::Heart, ran: false };
             let path = if item.claim.class == claim::Class::Symbol { item.claim.of.as_deref() } else { Some(item.claim.text.as_str()) };
             let ours = || path.is_some_and(|path| claim::language(&file).is_some_and(|language| own::owns(&repo, language, path, &file)));
-            // An edit may only repeat a line, to say where it belongs.
-            let new = wrote(&added, &repo, &file, line) && !wrote(&removed, &repo, &file, line);
-            if !sure(&item) || !new || !seen.insert(item.claim.clone()) || ours() {
+            if !sure(&item) || !new(line) || !seen.insert(item.claim.clone()) || ours() {
                 continue;
             }
             if let Verdict::Missing(why) = installed.check(&item) {
@@ -544,9 +544,11 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
             }
         }
         lines.extend(same.into_iter().filter(|(_, names)| names.len() > ALIKE).map(|(why, names)| format!("- {why}: so it is for {} too", names[ALIKE..].join(", "))));
+        calls.extend(installed.misfits(&file, &new).iter().map(misfit));
     }
     let imports = (!lines.is_empty()).then(|| format!("These imports do not match the installed packages:\n{}", lines.join("\n")));
-    let text = [imports, upgrades].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    let calls = (!calls.is_empty()).then(|| format!("These calls do not fit the installed packages:\n{}", calls.join("\n")));
+    let text = [imports, calls, upgrades].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
     Ok((!text.is_empty()).then(|| agent_sessions::reply::reply(agent, &payload, &text)))
 }
 
@@ -580,6 +582,11 @@ fn log_of(payload: &serde_json::Value) -> Option<Session> {
 fn parsed(log: &Path) -> anyhow::Result<Session> {
     let codex = log.file_name().is_some_and(|name| name.to_string_lossy().starts_with("rollout-"));
     if codex { parse::codex(log) } else { parse::claude(log) }
+}
+
+/// A call that does not fit, on one line.
+fn misfit(misfit: &Misfit) -> String {
+    format!("- {} in {}:{}: {}{}", misfit.name, misfit.file, misfit.line, misfit.why, by(misfit.subagent.as_ref()))
 }
 
 /// One mistake on one line, with the way out when the package shows it.

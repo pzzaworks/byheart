@@ -102,6 +102,11 @@ pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<Exi
         rust::Found::Away(which) => bail!("{which} is locked but not downloaded, so there is nothing to read. `cargo fetch` gets it"),
         rust::Found::No(mut known) => {
             if npm.is_none() && crates.is_none() {
+                if (py.is_some() || python::fits(folder))
+                    && let Some(reader) = python::itself(folder, path)?
+                {
+                    return Ok(reader.look(wanted, &note));
+                }
                 known.extend(python::names(folder, path)?);
             }
             let Some(name) = name else { bail!("`{path}` is not the name of an installed package") };
@@ -119,29 +124,39 @@ fn lists(dir: &Path, name: Option<&str>) -> bool {
 
 /// What came of an upgrade, as text, and whether something changed.
 pub fn upgrade(folder: &Path, asked: &str, from: Option<&str>, most: usize) -> anyhow::Result<(String, bool)> {
-    let name = asked.strip_prefix("npm:").or(asked.strip_prefix("crate:")).unwrap_or(asked);
-    let earlier = |now: &str, npm: bool| match from {
+    let name = ["npm:", "crate:", "py:"].iter().find_map(|mark| asked.strip_prefix(mark)).unwrap_or(asked);
+    let earlier = |now: &str, language: Language| match from {
         Some(from) => Ok(from.to_owned()),
-        None => older::before(folder, name, now, npm).with_context(|| format!("the lock file in Git has no other version of {name} than {now}. Name one: byheart changed {asked} --from <version>")),
+        None => older::before(folder, name, now, language).with_context(|| format!("the lock file in Git has no other version of {name} than {now}. Name one: byheart changed {asked} --from <version>")),
     };
-    let top = if asked.starts_with("crate:") || package(name) != Some(name) { None } else { homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()) };
+    let top = if asked.starts_with("crate:") || asked.starts_with("py:") || package(name) != Some(name) { None } else { homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()) };
     if let Some(top) = top {
         let mut new = Installed::open(&top, name, name)?;
-        let from = earlier(&new.number(), true)?;
+        let from = earlier(&new.number(), Language::Script)?;
         let kept = older::kept(&top, name, &from).with_context(|| format!("{name} {from} is no longer on this machine. `npm cache add {name}@{from}` gets it without changing the project"))?;
         let mut old = Installed::open(&kept.top, name, name)?;
         let used = new.usage().used(Language::Script);
         let shown = |path: &Path| path.strip_prefix(&top).unwrap_or(path).display().to_string();
         return Ok(changed::report(name, &mut old, &mut new, &used, shown, most));
     }
-    let now = rust::versions(folder);
-    let from = match now.get(name) {
-        Some(now) => earlier(now, false)?,
-        None => bail!("{name} is not a package that this project asks for"),
+    let crates = if asked.starts_with("py:") { BTreeMap::new() } else { rust::versions(folder) };
+    let Some(now) = crates.get(name) else {
+        let now = if asked.starts_with("npm:") || asked.starts_with("crate:") { None } else { python::version(folder, name) };
+        let Some(now) = now else { bail!("{name} is not a package that this project asks for") };
+        return upgrade_python(folder, name, &earlier(&now, Language::Python)?, most);
     };
+    let from = earlier(now, Language::Rust)?;
     let Some((mut new, old)) = rust::both(folder, name, &from)? else { bail!("{name} is not installed here") };
     let mut old = old.with_context(|| format!("{name} {from} was not downloaded, or is no longer on this machine"))?;
     let used = new.usage().used(Language::Rust);
+    Ok(changed::report(name, &mut old, &mut new, &used, |path| path.display().to_string(), most))
+}
+
+fn upgrade_python(folder: &Path, name: &str, from: &str, most: usize) -> anyhow::Result<(String, bool)> {
+    let Some((mut new, old)) = python::both(folder, name, from) else { bail!("{name} is not installed in the environment of this folder") };
+    // Until the end, since an older version may be unpacked for this.
+    let (mut old, _kept) = old.with_context(|| format!("{name} {from} is no longer on this machine: no other environment of this project has it, and neither has the cache of uv or pip. `pip download --no-deps -d /tmp {name}=={from}` or `uv run --isolated --no-project --with {name}=={from} true` gets it without changing the project"))?;
+    let used = new.usage().used(Language::Python);
     Ok(changed::report(name, &mut old, &mut new, &used, |path| path.display().to_string(), most))
 }
 

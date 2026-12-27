@@ -598,7 +598,7 @@ fn choices(input: ParseStream) -> syn::Result<Vec<(Option<TokenStream>, TokenStr
     }
 }
 
-fn flatten(tree: &UseTree, path: &mut Vec<String>, out: &mut dyn FnMut(Option<String>, Vec<String>)) {
+pub fn flatten(tree: &UseTree, path: &mut Vec<String>, out: &mut dyn FnMut(Option<String>, Vec<String>)) {
     let with = |path: &[String], name: &syn::Ident| [path, &[name.unraw().to_string()]].concat();
     match tree {
         UseTree::Path(part) => {

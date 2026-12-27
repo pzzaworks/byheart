@@ -12,8 +12,10 @@ use anyhow::Context;
 use regex::Regex;
 use serde::Serialize;
 
+use crate::answer::wide;
 use crate::claim::{Class, Language, claims, language, placed};
 use crate::dated::{Dated, dated};
+use crate::exports::near;
 use crate::origin::{Traced, holds};
 use crate::own::above;
 use crate::verify::{Installed, Verdict};
@@ -29,6 +31,46 @@ pub struct Misfit {
     /// The subagent that wrote it, where the main agent did not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
+}
+
+/// The same as it is seen in one file.
+pub struct Unfit {
+    pub line: usize,
+    /// What is called, as the code writes it.
+    pub name: String,
+    pub why: String,
+}
+
+/// The names that are close to one, or else those that only a letter or two keep
+/// from it.
+pub fn closest(own: &BTreeSet<String>, name: &str) -> Vec<String> {
+    let close = near(own, name);
+    if close.is_empty() { own.iter().filter(|other| name.len() > 3 && apart(name, other) < 3).cloned().collect() } else { close }
+}
+
+/// The end of a remark that something is not there: what is close to it, or
+/// else what it `has`.
+pub fn like(own: &BTreeSet<String>, name: &str, has: &str) -> String {
+    let close = closest(own, name);
+    let quoted = |names: &mut dyn Iterator<Item = &String>| names.map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+    match (close.is_empty(), own.is_empty()) {
+        (false, _) => format!(". Close: {}", quoted(&mut close.iter())),
+        (true, false) => format!(". It {has} {}", wide(&quoted(&mut own.iter()), 240)),
+        (true, true) => String::new(),
+    }
+}
+
+/// How many letters have to change to make one name of the other.
+fn apart(one: &str, other: &str) -> usize {
+    let mut row: Vec<usize> = (0..=other.len()).collect();
+    for (at, mine) in one.bytes().enumerate() {
+        let mut before = std::mem::replace(&mut row[0], at + 1);
+        for (to, theirs) in other.bytes().enumerate() {
+            let here = (before + usize::from(mine != theirs)).min(row[to] + 1).min(row[to + 1] + 1);
+            before = std::mem::replace(&mut row[to + 1], here);
+        }
+    }
+    row[other.len()]
 }
 
 /// What a project's own compiler says about the files an agent wrote.

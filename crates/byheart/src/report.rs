@@ -179,7 +179,10 @@ fn judge(finding: &mut Finding, now: &mut Now, installed: &mut Installed, compil
 pub fn verify(works: &mut [Work], repo: &Path, own: &dyn Fn(&str) -> bool) -> Gaps {
     let mut installed = Installed::new(repo);
     let files: HashSet<&str> = works.iter().flat_map(|work| work.wrote.keys().map(String::as_str)).collect();
-    let answer = ask(repo, &files, own, &mut installed);
+    let mut answer = ask(repo, &files, own, &mut installed);
+    let mut others: Vec<&str> = files.into_iter().collect();
+    others.sort_unstable();
+    answer.misfits.extend(others.into_iter().flat_map(|file| installed.misfits(file, &|_| true)));
     let mut now = Now::new(repo);
     for work in works {
         work.findings.iter_mut().for_each(|finding| judge(finding, &mut now, &mut installed, &answer));
@@ -223,7 +226,7 @@ pub fn join(session: String, mut works: Vec<Work>, gaps: &Gaps) -> Report {
             add(&mut out.findings, finding);
         }
         for misfit in work.misfits {
-            if !out.misfits.iter().any(|other| (&other.file, other.line, &other.name) == (&misfit.file, misfit.line, &misfit.name)) {
+            if !out.misfits.iter().any(|other| (&other.file, other.line, &other.name, &other.why) == (&misfit.file, misfit.line, &misfit.name, &misfit.why)) {
                 out.misfits.push(Misfit { subagent: subagent.clone(), ..misfit });
             }
         }

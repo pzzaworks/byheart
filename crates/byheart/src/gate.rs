@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 use crate::calls::Gaps;
 use crate::origin::{instructions, written};
-use crate::report::{Work, by, join, own_names, verify, work, wrong};
+use crate::report::{Work, join, own_names, verify, work, wrong};
 use crate::verify::Installed;
-use crate::{finding, outdated, parsed};
+use crate::{finding, misfit, outdated, parsed};
 
 /// How much of the subagents' logs one stop reads. Each of them is read at its
 /// own end; more is left only when Byheart came in the middle of a job.
@@ -260,7 +260,7 @@ fn reason(works: Vec<Work>, repo: &Path) -> Option<String> {
     let report = join(String::new(), works, &Gaps::default());
     let installed = Installed::new(repo);
     let mut lines: Vec<String> = wrong(&report.findings).map(|(item, why)| finding(&item.traced, why, item.subagent.as_ref(), &installed)).collect();
-    lines.extend(report.misfits.iter().map(|misfit| format!("- {} in {}:{}: {}{}", misfit.name, misfit.file, misfit.line, misfit.why, by(misfit.subagent.as_ref()))));
+    lines.extend(report.misfits.iter().map(misfit));
     let old: Vec<String> = report.dated.iter().map(|item| format!("- {}", outdated(item))).collect();
     let part = |title: &str, lines: Vec<String>| (!lines.is_empty()).then(|| format!("{title}:\n{}", lines.join("\n")));
     let parts = [

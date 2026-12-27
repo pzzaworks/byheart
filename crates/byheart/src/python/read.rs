@@ -73,6 +73,8 @@ pub struct Item {
     /// The condition that does not hold here.
     pub off: Option<String>,
     arm: usize,
+    /// It was handed through something else after it was declared.
+    pub handed: bool,
 }
 
 pub enum Node {
@@ -124,6 +126,8 @@ pub struct Def {
     pub settable: bool,
     /// The decorators that are to be told.
     pub marks: Vec<String>,
+    /// The names of all of them. What is no name is empty.
+    pub wraps: Vec<String>,
     /// What says that it is out of date.
     pub old: Option<String>,
     /// The same, but only for some uses.
@@ -147,10 +151,13 @@ pub struct Class {
     /// `metaclass=Meta`, `total=False`
     pub keywords: Vec<(String, String)>,
     pub marks: Vec<String>,
+    pub wraps: Vec<String>,
     pub old: Option<String>,
     pub scope: Scope,
     /// What its methods set on `self`.
     pub sets: Vec<Item>,
+    /// What it declares and its methods set again.
+    pub again: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -252,6 +259,7 @@ impl Scope {
                 && !matches!(known.node, Node::Value(_))
                 && value.text.as_deref().is_some_and(word)
             {
+                known.handed = true;
                 return;
             }
             if known.arm == item.arm {
@@ -350,7 +358,7 @@ impl Body<'_, '_> {
         if !self.sets.iter().any(|known| known.name == name) {
             let doc = self.reader.beside(expr.range().start().to_usize());
             let line = self.reader.line(expr.range().start().to_usize());
-            self.sets.push(Item { name: name.to_owned(), line, end: line, doc, node: Node::Value(value), typing: false, off: None, arm: 0 });
+            self.sets.push(Item { name: name.to_owned(), line, end: line, doc, node: Node::Value(value), typing: false, off: None, arm: 0, handed: false });
         }
     }
 
@@ -673,7 +681,7 @@ impl Reader<'_> {
         for (at, stmt) in body.iter().enumerate() {
             let start = stmt.range().start().to_usize();
             let (line, end) = (self.line(start), self.line(stmt.range().end().to_usize()));
-            let item = |name: &str, doc: String, node: Node| Item { name: name.to_owned(), line, end, doc, node, typing: when.typing, off: when.off.clone(), arm: when.arm };
+            let item = |name: &str, doc: String, node: Node| Item { name: name.to_owned(), line, end, doc, node, typing: when.typing, off: when.off.clone(), arm: when.arm, handed: false };
             // A string below a value says what it is.
             let below = |reader: &Self| match body.get(at + 1) {
                 Some(Stmt::Expr(next)) => literal(&next.value).map(|text| docs::clean(&text)),
@@ -937,7 +945,7 @@ impl Reader<'_> {
                 match (args.get(1).and_then(literal), owner) {
                     // `setattr(thing, "__module__", ...)` adds nothing.
                     (Some(name), _) if name.starts_with("__") => {}
-                    (Some(name), Some(owner)) => self.given.push((owner, Item { name, line, end: line, doc: String::new(), node: Node::Value(Value::default()), typing: false, off: None, arm: 0 })),
+                    (Some(name), Some(owner)) => self.given.push((owner, Item { name, line, end: line, doc: String::new(), node: Node::Value(Value::default()), typing: false, off: None, arm: 0, handed: false })),
                     (_, owner) => {
                         let why = format!("`setattr` in line {line}");
                         let class = owner.clone().filter(|owner| scope.items.iter().any(|item| item.name == *owner && matches!(item.node, Node::Class(_))));
@@ -1103,6 +1111,7 @@ impl Reader<'_> {
                 _ => {}
             }
         }
+        out.wraps = wraps(&def.decorator_list);
         (out.marks, out.old) = self.marks(&def.decorator_list, false);
         out.marks.retain(|mark| !matches!(last(mark.trim_start_matches('@')), "abstractclassmethod" | "abstractstaticmethod") && !(out.role == Role::Property && last(mark.trim_start_matches('@')) == "cached_property"));
         // Only a method has an object.
@@ -1129,7 +1138,7 @@ impl Reader<'_> {
     }
 
     fn class(&mut self, def: &StmtClassDef) -> Class {
-        let mut out = Class { generics: def.type_params.as_ref().map(|list| self.flat(&**list)).unwrap_or_default(), bases: Vec::new(), keywords: Vec::new(), marks: Vec::new(), old: None, scope: Scope::default(), sets: Vec::new() };
+        let mut out = Class { generics: def.type_params.as_ref().map(|list| self.flat(&**list)).unwrap_or_default(), bases: Vec::new(), keywords: Vec::new(), marks: Vec::new(), wraps: wraps(&def.decorator_list), old: None, scope: Scope::default(), sets: Vec::new(), again: Vec::new() };
         if let Some(given) = &def.arguments {
             // `*bases` cannot be followed.
             out.bases.extend(given.args.iter().map(|base| Base { text: self.flat(base), name: dotted(base) }));
@@ -1141,10 +1150,17 @@ impl Reader<'_> {
         self.block(&def.body, &When::default(), &mut scope, Some(&mut sets));
         (self.all, self.getter) = (all, getter);
         // What is declared needs no second mention.
-        sets.retain(|set| !scope.items.iter().any(|item| item.name == set.name));
+        let declared = |set: &Item| scope.items.iter().any(|item| item.name == set.name);
+        out.again = sets.iter().filter(|set| declared(set)).map(|set| set.name.clone()).collect();
+        sets.retain(|set| !declared(set));
         (out.scope, out.sets) = (scope, sets);
         out
     }
+}
+
+/// What decorators are called: `functools.cache`, also of a call.
+fn wraps(list: &[Decorator]) -> Vec<String> {
+    list.iter().map(|mark| dotted(if let Expr::Call(call) = &mark.expression { &call.func } else { &mark.expression }).unwrap_or_default()).collect()
 }
 
 /// All texts in an expression.

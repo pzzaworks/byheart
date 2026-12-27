@@ -135,14 +135,17 @@ fn described(text: &str) -> Option<String> {
     rest[1..].split(mark).next().map(str::to_owned)
 }
 
+/// `field(default=3)`, `Field(...)`, `attr.ib()`: what is needed has no default.
+pub fn needed(text: &str) -> bool {
+    text == "..." || (text.contains("ield(") || text.contains("ib(")) && !text.contains("default") && !text.contains("factory") && (text.contains("(...") || text.contains("()") || text.contains("(description") || text.contains("(validator") || text.contains("(alias"))
+}
+
 /// How a class is called to make one, from its fields.
 pub fn made(name: &str, fields: &[&Item]) -> String {
     let one = |item: &&Item| {
         let Node::Value(value) = &item.node else { return item.name.clone() };
         let text = value.text.as_deref().unwrap_or("...");
-        // `field(default=3)`, `Field(...)`, `attr.ib()`: what is needed has no default.
-        let needed = text == "..." || (text.contains("ield(") || text.contains("ib(")) && !text.contains("default") && !text.contains("factory") && (text.contains("(...") || text.contains("()") || text.contains("(description") || text.contains("(validator") || text.contains("(alias"));
-        if needed { item.name.clone() } else { format!("{}=...", item.name) }
+        if needed(text) { item.name.clone() } else { format!("{}=...", item.name) }
     };
     format!("{name}({})", fields.iter().map(one).collect::<Vec<_>>().join(", "))
 }

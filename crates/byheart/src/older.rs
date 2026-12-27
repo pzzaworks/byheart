@@ -11,12 +11,23 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 use crate::cargo::Lock;
+use crate::claim::Language;
 use crate::exports::{manifest, plain};
+use crate::python::plainly;
 
 /// The files that say which version was chosen.
-pub const LOCKS: [&str; 6] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock"];
+pub const LOCKS: [&str; 10] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", "uv.lock", "poetry.lock", "pdm.lock", "requirements.txt"];
 /// So many changes of a lock file are looked at.
 const COMMITS: &str = "40";
+
+/// Whose packages a lock file is about.
+pub fn whose(lock: &str) -> Language {
+    match lock {
+        "Cargo.lock" => Language::Rust,
+        "uv.lock" | "poetry.lock" | "pdm.lock" | "requirements.txt" => Language::Python,
+        _ => Language::Script,
+    }
+}
 
 /// The versions of a package that the text of a lock file has.
 pub fn locked(file: &str, text: &str, name: &str) -> Vec<String> {
@@ -24,8 +35,15 @@ pub fn locked(file: &str, text: &str, name: &str) -> Vec<String> {
         let pattern = Regex::new(&pattern).expect("a valid pattern");
         pattern.captures_iter(text).map(|hit| hit[1].to_owned()).collect()
     };
+    // One package may be written in several ways in Python.
+    let python = |pattern: &str| -> Vec<String> {
+        let pattern = Regex::new(pattern).expect("a valid pattern");
+        pattern.captures_iter(text).filter(|hit| plainly(&hit[1]) == plainly(name)).map(|hit| hit[2].to_owned()).collect()
+    };
     let quoted = regex::escape(name);
     match file {
+        "uv.lock" | "poetry.lock" | "pdm.lock" => python(r#"(?m)^\[\[package\]\]\s*\nname = "([^"\n]+)"\s*\nversion = "([^"\n]+)""#),
+        "requirements.txt" => python(r"(?m)^\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]\n]*\])?\s*===?\s*(\d[\w.+!]*)"),
         "Cargo.lock" => Lock::parse(text).find(name).map(|(_, versions)| versions.clone()).unwrap_or_default(),
         "pnpm-lock.yaml" => all(format!(r"(?m)^\s+'?{quoted}'?:\s*\n\s+specifier:[^\n]*\n\s+version: '?(\d[^\s('_]*)")),
         "yarn.lock" => all(format!(r#"(?m)^"?{quoted}@[^\n]*:\s*\n\s+version:? "?(\d[^\s"]*)"#)),
@@ -49,10 +67,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// The version that the project had before this one, as its history has it.
-pub fn before(folder: &Path, name: &str, now: &str, npm: bool) -> Option<String> {
+pub fn before(folder: &Path, name: &str, now: &str, language: Language) -> Option<String> {
     let root = project(folder);
     for dir in folder.ancestors().take_while(|dir| dir.starts_with(&root)) {
-        for lock in LOCKS.iter().filter(|lock| (**lock != "Cargo.lock") == npm && dir.join(lock).is_file()) {
+        for lock in LOCKS.iter().filter(|lock| whose(lock) == language && dir.join(lock).is_file()) {
             let path = format!("./{lock}");
             for commit in git(dir, &["log", "-n", COMMITS, "--format=%h", "--", &path])?.lines() {
                 let Some(text) = git(dir, &["show", &format!("{commit}:{path}")]) else { continue };
@@ -186,6 +204,8 @@ mod tests {
         assert_eq!(locked("yarn.lock", "\npost@^2.0.0:\n  version \"2.2.0\"\n  resolved \"x\"\n", "post"), ["2.2.0"]);
         assert_eq!(locked("yarn.lock", "\n\"post@npm:^2.0.0\":\n  version: 2.3.0\n", "post"), ["2.3.0"]);
         assert_eq!(locked("bun.lock", "    \"post\": [\"post@2.4.0\", \"\", {}],\n", "post"), ["2.4.0"]);
+        assert_eq!(locked("uv.lock", "[[package]]\nname = \"post-box\"\nversion = \"0.1.0\"\nsource = {}\n\n[[package]]\nname = \"post\"\nversion = \"0.2\"\n", "Post_Box"), ["0.1.0"]);
+        assert_eq!(locked("requirements.txt", "# post==1\npost-box==2.0\n  Post[fast] == 1.5.0 ; python_version > '3'\npost>=1\n", "post"), ["1.5.0"]);
         assert_eq!(locked("Cargo.lock", "[[package]]\nname = \"post-box\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"post-box\"\nversion = \"0.2.0\"\n", "post_box"), ["0.1.0", "0.2.0"]);
     }
 

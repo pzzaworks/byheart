@@ -109,6 +109,15 @@ pub fn environments(folder: &Path) -> Vec<Env> {
     out
 }
 
+/// The modules of Python itself, to be read like a package: those of the first
+/// environment here, or without one those of the `python3` on the PATH.
+pub fn itself(folder: &Path) -> Option<Env> {
+    let envs = environments(folder);
+    let known = envs.iter().find_map(|env| Some((env.library.clone()?, env.version)));
+    let (library, version) = known.or_else(|| if envs.is_empty() { on_path(None) } else { None })?;
+    Some(Env { sites: vec![library.clone()], paths: vec![library], linked: BTreeMap::new(), library: None, version, dists: OnceCell::new() })
+}
+
 /// `python3.14` in a `lib`, the newest first.
 fn pythons(lib: &Path) -> Vec<((u32, u32), PathBuf)> {
     let mut out: Vec<((u32, u32), PathBuf)> = std::fs::read_dir(lib).into_iter().flatten().filter_map(Result::ok).filter_map(|entry| Some((version(entry.file_name().to_str()?.strip_prefix("python")?)?, entry.path()))).collect();
@@ -160,6 +169,17 @@ impl Env {
         let mut out = Self { paths: sites.clone(), sites, linked: BTreeMap::new(), library, version, dists: OnceCell::new() };
         out.links();
         Some(out)
+    }
+
+    /// Whether it is Python itself that is read here.
+    pub fn is_python(&self) -> bool {
+        self.library.is_none() && self.sites[0].join("os.py").is_file()
+    }
+
+    /// The same with another folder in front, in which one package is older.
+    pub fn beside(&self, site: &Path) -> Self {
+        let before = |list: &[PathBuf]| [&[site.to_path_buf()], list].concat();
+        Self { sites: before(&self.sites), paths: before(&self.paths), linked: BTreeMap::new(), library: self.library.clone(), version: self.version, dists: OnceCell::new() }
     }
 
     /// What is installed from a folder: `.pth` files name that folder, or run a
@@ -272,11 +292,28 @@ pub fn compiled(path: &Path) -> Option<PathBuf> {
 }
 
 /// The folder with the modules of Python itself.
-fn library(root: &Path, home: Option<PathBuf>, (major, minor): (u32, u32)) -> Option<PathBuf> {
-    let name = format!("python{major}.{minor}");
-    let near = |bin: &Path| -> Option<PathBuf> { [bin.parent()?.join("lib").join(&name), bin.join("Lib"), bin.parent()?.join("Lib")].into_iter().find(|dir| dir.join("os.py").is_file()) };
-    let program = ["bin/python", "bin/python3", "Scripts/python.exe"].iter().filter_map(|path| root.join(path).canonicalize().ok()).find_map(|path| near(path.parent()?));
-    program.or_else(|| near(&home?)).or_else(|| near(&root.join("bin")))
+fn library(root: &Path, home: Option<PathBuf>, version: (u32, u32)) -> Option<PathBuf> {
+    let program = ["bin/python", "bin/python3", "Scripts/python.exe"].iter().filter_map(|path| root.join(path).canonicalize().ok()).find_map(|path| near(path.parent()?, version));
+    program.or_else(|| near(&home?, version)).or_else(|| near(&root.join("bin"), version)).or_else(|| on_path(Some(version)).map(|(library, _)| library))
+}
+
+/// The modules that belong to the programs of a folder.
+fn near(bin: &Path, (major, minor): (u32, u32)) -> Option<PathBuf> {
+    [bin.parent()?.join(format!("lib/python{major}.{minor}")), bin.join("Lib"), bin.parent()?.join("Lib")].into_iter().find(|dir| dir.join("os.py").is_file())
+}
+
+/// The modules of a Python on the PATH, of one version if that matters. Where it
+/// stands says enough, so it is never started.
+fn on_path(wanted: Option<(u32, u32)>) -> Option<(PathBuf, (u32, u32))> {
+    let names = wanted.map(|(major, minor)| format!("python{major}.{minor}")).into_iter().chain(["python3".to_owned(), "python".to_owned()]);
+    let names: Vec<String> = names.collect();
+    std::env::split_paths(&std::env::var_os("PATH")?).flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>()).filter_map(|path| path.canonicalize().ok()).find_map(|path| {
+        let bin = path.parent()?;
+        // `python3` leads to `python3.14`.
+        let said = path.file_name()?.to_str()?.strip_prefix("python").and_then(version);
+        let version = wanted.or(said).or_else(|| pythons(&bin.parent()?.join("lib")).into_iter().find(|(_, dir)| dir.join("os.py").is_file()).map(|(version, _)| version))?;
+        near(bin, version).map(|library| (library, version))
+    })
 }
 
 /// `MAPPING = {'name': '/path/src/name'}` in the finder of an editable install.

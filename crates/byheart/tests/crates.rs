@@ -111,6 +111,57 @@ fn a_wrong_path_into_a_crate_is_told_at_once() {
 }
 
 #[test]
+fn a_call_that_a_type_of_a_crate_does_not_have_is_told_at_once() {
+    const MORE: &str = "pub struct Cup { size: u8 }\nimpl Cup {\n    pub fn new() -> Self { Self { size: 6 } }\n    pub fn open(name: &str) -> Result<Self, u8> { Err(0) }\n    pub async fn wait() -> Cup { Self::new() }\n    pub fn sides() -> u8 { 6 }\n    pub fn throw(&self) -> u8 { self.size }\n    fn inside(&self) {}\n}\nimpl seq::Pick for Cup {}\n#[derive(Clone)]\npub struct Smart;\nimpl std::ops::Deref for Smart { type Target = Cup; fn deref(&self) -> &Cup { todo!() } }\n#[magic]\npub struct Magic;\npub trait Shake { fn shake(&self); }\nimpl<T> Shake for T { fn shake(&self) {} }\npub trait Extra { fn extra(&self) {} }\n";
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+    yard(home, &repo, MORE);
+    let told = |code: &str| warned(home, &repo, code);
+    let wrong = "use dice::{Cup, seq::Side};\nfn a() { let cup = Cup::new(); cup.thorw(); cup.throw(); Cup::news(); }\nfn b(cup: &Cup) { cup.roll_all(); }\nasync fn c() -> Result<(), u8> { let one = Cup::open(\"a\")?; one.trow(); let two = Cup::wait().await; two.thro(); let three: Cup = make(); three.throws(); Ok(()) }\nfn d() { dice::Cup::side(); Side::Middle(1); }\nfn dice() {}\n";
+    let said = told(wrong);
+    for want in [
+        "These calls do not fit the installed packages:",
+        "- cup.thorw in src/main.rs:2: `dice::Cup` of dice 2.0.0 has no `thorw`. Close: `throw`",
+        "- Cup::news in src/main.rs:2: `dice::Cup` of dice 2.0.0 has no `news`. Close: `new`",
+        "- cup.roll_all in src/main.rs:3: `dice::Cup` of dice 2.0.0 has no `roll_all`. It has `new`, `open`, `sides`, `throw`, `wait`",
+        "- one.trow in src/main.rs:4:",
+        "- two.thro in src/main.rs:4:",
+        "- three.throws in src/main.rs:4:",
+        "- dice::Cup::side in src/main.rs:5:",
+        "- Side::Middle in src/main.rs:5: `dice::seq::Side` of dice 2.0.0 has no `Middle`. It has `Left`, `Right`",
+    ] {
+        assert!(said.contains(want), "no `{want}` in:\n{said}");
+    }
+    assert_eq!(said.lines().count(), 9, "{said}");
+    for right in [
+        // What the type has, or gets from what is always there.
+        "use dice::Cup;\nfn a() { let cup = Cup::new(); cup.throw(); cup.clone(); cup.shake(); cup.inside(); cup.into(); Cup::from(1); }\n",
+        // Not sure which type it is.
+        "use dice::Cup;\nfn a() { let cup = Cup::new(); let cup = cup.throw(); cup.pow_of(2); }\n",
+        "use dice::Cup;\nfn a() { let six = Cup::sides(); six.pow_of(2); let cup = Cup::open(\"a\"); cup.map_it(2); let two = Cup::wait(); two.pin_it(); }\n",
+        "use dice::Cup;\nfn a() { let cup = Cup::new(); [1].iter().map(|cup| cup.pow_of(2)); }\n",
+        "use dice::Cup;\nfn a() { let cup = Cup::new(); swap! { let cup = 1; } cup.pow_of(2); }\n",
+        "use dice::Cup;\nfn a<Cup: Own>() { Cup::made(); }\n",
+        // `Deref`, and a macro that may write more.
+        "use dice::{Smart, Magic};\nfn a(one: Smart, two: Magic) { one.anything(); two.anything(); }\n",
+        // A trait in scope.
+        "use dice::Cup;\ntrait Own { fn own(&self); }\nimpl Own for Cup { fn own(&self) {} }\nfn a(cup: Cup) { cup.own(); }\n",
+        "use dice::{Cup, Extra};\nfn a(cup: Cup) { cup.extra(); }\n",
+        "use dice::Cup;\nuse other::*;\nfn a(cup: Cup) { cup.anything(); }\n",
+        "use dice::Cup;\nuse other::Thing;\nfn a(cup: Cup) { cup.anything(); }\n",
+        "use dice::Cup;\ninclude!(\"made.rs\");\nfn a(cup: Cup) { cup.anything(); }\n",
+        // Another build has other code.
+        "use dice::Cup;\n#[cfg(feature = \"next\")]\nfn a(cup: Cup) { cup.anything(); }\n",
+    ] {
+        assert_eq!(told(right), "", "{right}");
+    }
+    for more in ["include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n", "make! { impl Cup { anything } }\n"] {
+        yard(home, &repo, &format!("{MORE}{more}"));
+        assert_eq!(told("use dice::Cup;\nfn a(cup: Cup) { cup.anything(); }\n"), "", "{more}");
+    }
+}
+
+#[test]
 fn what_a_crate_does_not_show_is_not_called_wrong() {
     for more in ["include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n", "make! { Pick }\n", "pub use far_away::*;\n"] {
         let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -156,4 +207,17 @@ fn what_a_build_script_writes_is_known_from_the_script() {
     write(home, ".cargo/registry/src/index/dice-2.0.0/build.rs", "fn main() { std::fs::write(out(), \"pub struct Made;\").unwrap(); }\n");
     let said = warned(home, &repo, "use dice::{Made, Mode};\nfn main() {}\n");
     assert!(said.contains("has no `dice::Mode`") && !said.contains("`dice::Made`"), "{said}");
+}
+
+#[test]
+fn a_crate_that_only_another_one_asks_for_has_no_name_here() {
+    let (home, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, repo) = (home.path(), repo.path().canonicalize().unwrap());
+    yard(home, &repo, "");
+    write(home, ".cargo/registry/src/index/felt-1.0.0/Cargo.toml", "[package]\nname = \"felt\"\nversion = \"1.0.0\"\nedition = \"2021\"\n");
+    write(home, ".cargo/registry/src/index/felt-1.0.0/src/lib.rs", "pub struct Green;\n");
+    let source = "source = \"registry+https://example.com/index\"";
+    write(&repo, "Cargo.lock", &format!("version = 4\n\n[[package]]\nname = \"dice\"\nversion = \"2.0.0\"\n{source}\ndependencies = [\n \"felt\",\n]\n\n[[package]]\nname = \"felt\"\nversion = \"1.0.0\"\n{source}\n\n[[package]]\nname = \"yard\"\nversion = \"0.1.0\"\ndependencies = [\n \"dice\",\n]\n"));
+    // Whoever calls the macro has another `felt`.
+    assert_eq!(warned(home, &repo, "macro_rules! lay { () => { felt::Red::new() } }\n"), "");
 }

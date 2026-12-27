@@ -13,6 +13,9 @@ use super::print::{derives, marked, signature, tidy};
 use super::gates::Cfg;
 use super::tree::{At, Gate, Impl, Node, Seen, World, conditions, hidden};
 
+/// Attributes that the compiler and its tools read.
+pub const KNOWN: &[&str] = &["allow", "automatically_derived", "cfg", "cfg_attr", "clippy", "cold", "coverage", "deny", "deprecated", "diagnostic", "doc", "expect", "forbid", "inline", "must_use", "optimize", "rustfmt", "warn"];
+
 /// Where something is declared: a module, and the place of the entry in it.
 pub type Place = (At, usize);
 
@@ -357,7 +360,7 @@ impl World {
             let krate = self.get(place.0.0);
             derives(self, &krate.package, krate.modules[place.0.1].entries[place.1].attrs()).into_iter().filter(|(name, _)| GIVE.iter().any(|(known, _)| known == name)).for_each(|(name, _)| see(&name, String::new()));
             self.impls(place, |one| {
-                let (_, path, _) = one.item.trait_.as_ref()?;
+                let (_, path, _) = one.item.trait_.as_ref().filter(|_| !one.gates.iter().any(|gate| self.opens(place.0.0, gate) == Some(false)))?;
                 let last = path.segments.last()?;
                 let at = (place.0.0, one.module);
                 if last.ident == "Deref" {
@@ -379,8 +382,6 @@ impl World {
     pub fn gaps(&self, of: Place, derived: bool) -> Vec<String> {
         /// These write only the trait of their name, or nothing that is called.
         const PLAIN: &[&str] = &["Clone", "Copy", "Debug", "Default", "Eq", "Hash", "Ord", "PartialEq", "PartialOrd", "Serialize", "Deserialize", "Error", "thread_local", "lazy_static", "compile_error", "macro_rules"];
-        /// Attributes that the compiler and its tools read.
-        const KNOWN: &[&str] = &["allow", "automatically_derived", "cfg", "cfg_attr", "clippy", "cold", "coverage", "deny", "deprecated", "diagnostic", "doc", "expect", "forbid", "inline", "must_use", "optimize", "rustfmt", "warn"];
         let mut out: Vec<String> = Vec::new();
         let mut add = |said: String| if !out.contains(&said) { out.push(said) };
         for place in self.around(of) {
@@ -410,7 +411,7 @@ impl World {
     }
 
     /// A type or a trait with what one can call on it as well.
-    fn around(&self, of: Place) -> Vec<Place> {
+    pub fn around(&self, of: Place) -> Vec<Place> {
         let mut out = vec![of];
         let mut from = 0;
         for _ in 0..2 {

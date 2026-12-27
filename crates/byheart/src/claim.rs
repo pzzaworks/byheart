@@ -197,14 +197,22 @@ pub fn placed(path: &str, code: &str) -> Vec<(Claim, usize)> {
     found(path, code).into_iter().map(|(claim, at)| (claim, ends.partition_point(|end| *end < at) + 1)).collect()
 }
 
-/// The paths into crates that Rust code writes without a `use`, with their
-/// lines. The first word of one may also be something that this file cannot
-/// show, so only a crate that is there says anything about it.
+/// The names that only what is installed can say something about, with their
+/// lines: the paths into crates that Rust code writes without a `use`, whose
+/// first word may also be something that this file cannot show, and what Python
+/// code takes from Python itself.
 pub fn inline(path: &str, code: &str) -> Vec<(Claim, usize)> {
-    if language(path) != Some(Language::Rust) {
-        return Vec::new();
-    }
     let line = |at: usize| code[..at].matches('\n').count() + 1;
+    match language(path) {
+        Some(Language::Rust) => {}
+        // What is taken from Python itself.
+        Some(Language::Python) => {
+            let mut out = Vec::new();
+            taken(&read(code, Language::Python, Tags::of(path)), &comes_with_python, &mut out);
+            return out.into_iter().filter(|(claim, _)| claim.class == Class::Symbol).map(|(claim, at)| (claim, line(at))).collect();
+        }
+        _ => return Vec::new(),
+    }
     let paths = paths::inline(&read(code, Language::Rust, Tags::of(path))).into_iter();
     paths.filter(|one| !RUST_OWN.contains(&one.path[0].as_str())).filter_map(|one| one.path.split_last().map(|(last, before)| (Claim::of(Class::Symbol, last, &before.join("::")), line(one.at)))).collect()
 }
@@ -296,17 +304,26 @@ fn rust(plain: &Plain, out: &mut Found) {
     }
 }
 
+/// Whether a module is a part of Python.
+pub fn comes_with_python(name: &str) -> bool {
+    PYTHON_OWN.contains(&name)
+}
+
 fn python(plain: &Plain, out: &mut Found) {
-    let foreign = |name: &str| !PYTHON_OWN.contains(&name);
+    taken(plain, &|name| !comes_with_python(name), out);
+}
+
+/// What Python code imports, from the modules that count.
+fn taken(plain: &Plain, counts: &dyn Fn(&str) -> bool, out: &mut Found) {
     for hit in imports(&PYTHON_IMPORT, plain) {
         // `import a.b, c as d` names two packages.
         for (item, at) in hit.get(4).iter().flat_map(|list| items(list.as_str(), list.start())) {
-            if let Some(name) = WORD.find(item).filter(|name| foreign(name.as_str())) {
+            if let Some(name) = WORD.find(item).filter(|name| counts(name.as_str())) {
                 out.push((Claim::new(Class::Package, name.as_str()), at + name.start()));
             }
         }
         let Some(name) = hit.get(1) else { continue };
-        let Some(first) = name.as_str().split('.').next().filter(|first| foreign(first)) else { continue };
+        let Some(first) = name.as_str().split('.').next().filter(|first| counts(first)) else { continue };
         out.push((Claim::new(Class::Package, first), name.start()));
         for (item, at) in hit.get(2).or_else(|| hit.get(3)).iter().flat_map(|list| items(list.as_str(), list.start())) {
             if let Some(symbol) = WORD.find(item) {
