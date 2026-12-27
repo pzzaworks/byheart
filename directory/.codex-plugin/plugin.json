@@ -1,0 +1,37 @@
+{
+  "name": "byheart",
+  "version": "0.5.3",
+  "description": "Shows coding agents the real API of the packages you have installed, for the version that you have, in one answer.",
+  "author": {
+    "name": "Pzzaworks",
+    "url": "https://pzza.works"
+  },
+  "homepage": "https://byheart.pzza.works",
+  "repository": "https://github.com/pzzaworks/byheart",
+  "license": "MIT",
+  "keywords": [
+    "dependencies",
+    "api",
+    "types",
+    "hallucination"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Byheart",
+    "shortDescription": "The real API of your packages",
+    "longDescription": "Shows coding agents the real API of the packages you have installed, for the version that you have, in one answer.",
+    "developerName": "Pzzaworks",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read"
+    ],
+    "websiteURL": "https://byheart.pzza.works",
+    "defaultPrompt": [
+      "Which options does this package take in the version we have?",
+      "What changes for us when we upgrade this package?"
+    ],
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png"
+  },
+  "requires_local_executor": true
+}

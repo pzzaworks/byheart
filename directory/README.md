@@ -1,6 +1,6 @@
 # Byheart
 
-Lets your agent look up the real API of the packages in your project, for the version that is installed, in one answer. After it writes code, Byheart checks the imports and calls against that same code on your disk. It reads npm packages, Rust crates, Python packages and Go packages. The [results](https://byheart.pzza.works/research) come from measured sessions.
+Lets your agent look up the real API of the packages in your project, for the version that is installed, in one answer. It reads npm packages, Rust crates, Python packages and Go packages. The [results](https://byheart.pzza.works/research) come from measured sessions.
 
 ## Install
 
@@ -14,13 +14,11 @@ or, with Node.js 20 or newer, `npm install -g byheart-cli`. Then turn the plugin
 
 ## What it runs
 
-- As a session or a subagent starts, `byheart nudge` tells it that `byheart look` answers questions about installed packages.
-- After a tool call that wrote code, it names an import that is not there, and where the name really is.
-- The skill tells the agent how to use `byheart look` and `byheart changed`.
+It holds one skill and no hooks. The skill tells the agent how to use `byheart look` and `byheart changed`. The [version on GitHub](https://github.com/pzzaworks/byheart#as-a-plugin) also has hooks, which check what the agent wrote.
 
 ## What it reads and keeps
 
-It reads the packages on your disk and the files of the project you work in. The plugin does not read your conversations or the logs of your sessions. The hooks use no network, and there is no telemetry. Only `byheart look --fetch` goes online, when it is asked for: it downloads a package that you have not installed from npm, crates.io or PyPI. Nothing in a package is run.
+It reads the packages on your disk and the files of the project you work in. The plugin does not read your conversations or the logs of your sessions. There is no telemetry. Only `byheart look --fetch` goes online, when it is asked for: it downloads a package that you have not installed from npm, crates.io or PyPI. Nothing in a package is run.
 
 ## Try it
 

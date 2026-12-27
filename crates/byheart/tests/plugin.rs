@@ -94,12 +94,15 @@ fn it_says_when_the_program_is_missing_and_leaves_the_work_to_init() {
     assert_eq!(said(&with), "", "the hooks of init answer");
 }
 
-/// The official directory takes no plugin that reads what was said in a session.
+/// The public directories take no hooks from us, so there the skill stands alone.
 #[test]
-fn the_version_for_the_directory_reads_no_session() {
-    let whole = calls(&read(&top().join("plugin/hooks/hooks.json")), "claude");
-    let without: Vec<_> = whole.iter().filter(|(_, run)| run != "gate").cloned().collect();
-    assert!(whole.len() > without.len());
-    assert_eq!(calls(&read(&top().join("directory/hooks/hooks.json")), "claude"), without);
-    assert_eq!(read(&top().join("directory/.claude-plugin/plugin.json")), read(&top().join("plugin/.claude-plugin/plugin.json")));
+fn the_version_for_the_directories_is_a_skill_alone() {
+    let at = |file: &str| top().join("directory").join(file);
+    assert!(!at("hooks").exists());
+    for file in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
+        let manifest = read(&at(file));
+        assert_eq!((&manifest["name"], &manifest["version"]), (&json!(TOOL), &json!(env!("CARGO_PKG_VERSION"))), "{file}");
+        assert!(manifest.get("hooks").is_none(), "{file}");
+    }
+    assert!(std::fs::read_to_string(at("skills/byheart/SKILL.md")).unwrap().contains("byheart look <package>"));
 }
