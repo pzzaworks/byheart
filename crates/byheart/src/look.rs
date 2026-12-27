@@ -25,6 +25,7 @@ use crate::older;
 use crate::origin::holds;
 use crate::own::above;
 use crate::parts;
+use crate::go;
 use crate::python;
 use crate::rust;
 use crate::search;
@@ -82,14 +83,21 @@ pub fn has_packages(folder: &Path) -> bool {
     dirs.iter().any(|dir| lists(dir, None)) && dirs.iter().any(|dir| dir.join("node_modules").is_dir())
 }
 
-/// The command. It looks for an npm package, a crate and a Python package of
-/// this name.
+/// The command. It looks for an npm package, a crate, a Python package and a Go
+/// package of this name.
 pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<ExitCode> {
+    if let Some(path) = asked.strip_prefix("go:") {
+        return look_go(folder, path, asked, wanted, "");
+    }
     let (npm, crates, py) = (asked.strip_prefix("npm:"), asked.strip_prefix("crate:"), asked.strip_prefix("py:"));
     let path = npm.or(crates).or(py).unwrap_or(asked).trim_end_matches('/');
     let name = package(path).filter(|name| plain(name) && !name.contains(".."));
     let top = name.filter(|_| crates.is_none() && py.is_none()).and_then(|name| homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()));
     let mut note = String::new();
+    let marked = npm.or(crates).or(py).is_some();
+    if !marked && top.is_none() && go::is_path(path) {
+        return look_go(folder, path, asked, wanted, "");
+    }
     if npm.is_none() && crates.is_none() {
         let ours = name.zip(top.as_ref()).map(|(name, top)| [top.clone()].into_iter().chain(above(folder, "package.json")).any(|dir| lists(&dir, Some(name))));
         match python::choose(folder, path, ours, || if py.is_none() { rust::asks(folder, path) } else { None })? {
@@ -118,6 +126,20 @@ pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<Exi
         }
         rust::Found::Away(which) => bail!("{which} is locked but not downloaded, so there is nothing to read. `cargo fetch` gets it{}", fetch::hint(folder, &format!("crate:{path}"))),
         rust::Found::No(mut known) => {
+            // What comes with Go is asked for in a project of Go before what comes
+            // with Python.
+            if !marked && go::fits(folder) {
+                if go::has(folder, path) {
+                    let also = if python::fits(folder) && matches!(python::itself(folder, path), Ok(Some(_))) { format!("Python has a module of this name, too: byheart look py:{path}\n") } else { String::new() };
+                    return look_go(folder, path, asked, wanted, &also);
+                }
+                // Only the path of a Go package begins like this, or there is
+                // nothing else that could be meant.
+                let ways = path.contains('/') && !path.starts_with('@') && !path.contains("::");
+                if ways || known.is_empty() && !has_packages(folder) && python::versions(folder).is_empty() {
+                    return look_go(folder, path, asked, wanted, "");
+                }
+            }
             if npm.is_none() && crates.is_none() {
                 if (py.is_some() || python::fits(folder))
                     && let Some(reader) = python::itself(folder, path)?
@@ -133,6 +155,16 @@ pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<Exi
     }
 }
 
+fn look_go(folder: &Path, path: &str, asked: &str, wanted: &[String], note: &str) -> anyhow::Result<ExitCode> {
+    match go::open(folder, path) {
+        go::Found::Here(reader) => {
+            let note = note.to_owned() + &reader.parts(asked);
+            Ok(reader.look(wanted, &note))
+        }
+        go::Found::Away(why) => bail!(why),
+    }
+}
+
 /// Whether a manifest asks for this package, or for any.
 fn lists(dir: &Path, name: Option<&str>) -> bool {
     let own = manifest(dir);
@@ -141,6 +173,9 @@ fn lists(dir: &Path, name: Option<&str>) -> bool {
 
 /// What came of an upgrade, as text, and whether something changed.
 pub fn upgrade(folder: &Path, asked: &str, from: Option<&str>, most: usize) -> anyhow::Result<(String, bool)> {
+    if let Some(path) = asked.strip_prefix("go:").or_else(|| Some(asked).filter(|path| go::is_path(path) && !homes(folder).iter().any(|home| home.join("node_modules").join(path).is_dir()))) {
+        return upgrade_go(folder, path, asked, from, most);
+    }
     let name = ["npm:", "crate:", "py:"].iter().find_map(|mark| asked.strip_prefix(mark)).unwrap_or(asked);
     let earlier = |now: &str, language: Language| match from {
         Some(from) => Ok(from.to_owned()),
@@ -175,6 +210,18 @@ fn upgrade_python(folder: &Path, name: &str, from: &str, most: usize) -> anyhow:
     let (mut old, _kept) = old.with_context(|| format!("{name} {from} is no longer on this machine: no other environment of this project has it, and neither has the cache of uv or pip. `pip download --no-deps -d /tmp {name}=={from}` or `uv run --isolated --no-project --with {name}=={from} true` gets it without changing the project"))?;
     let used = new.usage().used(Language::Python);
     Ok(changed::report(name, &mut old, &mut new, &used, |path| path.display().to_string(), most))
+}
+
+fn upgrade_go(folder: &Path, path: &str, asked: &str, from: Option<&str>, most: usize) -> anyhow::Result<(String, bool)> {
+    let Some((module, now)) = go::module(folder, path) else { bail!("{path} belongs to no module that go.mod asks for and that is on this machine") };
+    let from = match from {
+        Some(from) => from.to_owned(),
+        None => older::before(folder, &module, &now, Language::Go).with_context(|| format!("go.mod in Git has no other version of {module} than {now}. Name one: byheart changed {asked} --from <version>"))?,
+    };
+    let Some((mut new, old)) = go::both(folder, path, &from) else { bail!("{path} cannot be read here") };
+    let mut old = old.with_context(|| format!("{module} {from} is not on this machine. `go mod download {module}@{from}` gets it without changing the project"))?;
+    let used = new.known(new.usage().used(Language::Go));
+    Ok(changed::report(path, &mut old, &mut new, &used, |path| path.display().to_string(), most))
 }
 
 /// The command for it.
@@ -1241,11 +1288,23 @@ fn named(title: &str, all: BTreeMap<String, String>) -> String {
     if named.is_empty() { String::new() } else { format!("{title}: {}{}. Answer and write for these versions; what you remember may be of another one.\n", named.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }
 }
 
+/// What reading an answer saves.
+fn instead(npm: bool, crates: bool, python: bool, go: bool) -> String {
+    let joined = |list: &[&str]| list.split_last().map_or_else(String::new, |(last, before)| if before.is_empty() { (*last).to_owned() } else { format!("{} and {last}", before.join(", ")) });
+    let chosen = |all: [(bool, &'static str); 4]| all.into_iter().filter(|(is, _)| *is).map(|(_, what)| what).collect::<Vec<_>>();
+    let places = chosen([(npm, "node_modules"), (crates, "~/.cargo"), (python, "site-packages"), (go, "the module cache")]);
+    let sources = chosen([(crates, "crates"), (python, if go { "Python packages" } else { "packages" }), (go, "modules"), (false, "")]);
+    let types = if npm { ".d.ts files" } else { "" };
+    let sources = if sources.is_empty() { String::new() } else { format!("the source of {}", joined(&sources)) };
+    let read = joined(&[types, &sources].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>());
+    if places.len() == 1 { format!("It takes the place of searching {} and reading {read}.", places[0]) } else { format!("It takes the place of searching {}, and of reading {read}.", joined(&places)) }
+}
+
 /// What an agent hears as its session starts, in a project with packages.
 pub fn announcement(folder: &Path) -> Option<String> {
-    let (packages, crates, python) = (has_packages(folder), rust::versions(folder), python::versions(folder));
-    let (crates_too, python_too) = (!crates.is_empty(), !python.is_empty());
-    if !packages && !crates_too && !python_too {
+    let (packages, crates, python, modules) = (has_packages(folder), rust::versions(folder), python::versions(folder), go::versions(folder));
+    let (crates_too, python_too, go_too) = (!crates.is_empty(), !python.is_empty(), go::fits(folder));
+    if !packages && !crates_too && !python_too && !go_too {
         return None;
     }
     // An agent can only run what its shell finds.
@@ -1274,15 +1333,15 @@ pub fn announcement(folder: &Path) -> Option<String> {
             if packages || crates_too { ", too" } else { "" }
         ));
     }
+    if go_too {
+        out.push_str(&named("Go modules here", modules));
+        out.push_str(&format!(
+            "Before you use a Go package, of a module or of Go itself, run `{program} look <import path> <names>`{}. It prints what the version in go.mod declares for all of them at once: import line, signature, fields and methods, promoted ones too, how to make one, what is deprecated, and an example from its tests.\n\
+             Ask for everything you need in one call, methods too: `{program} look net/http Client.Do NewRequestWithContext`. A name you do not know is found by what it does, in quotes: `{program} look net/http \"limit the size of a request body\"`. Without names it lists what is exported.\n",
+            if packages || crates_too || python_too { ", too" } else { "" }
+        ));
+    }
     out.push_str("Give it a call of its own, and another package another call at the same time. One answer fills nearly all that you are shown of a result, so with a second command on the same line you would have to read it from a file.\n");
-    out.push_str(match (packages, crates_too, python_too) {
-        (true, false, false) => "It takes the place of searching node_modules and reading .d.ts files.",
-        (false, true, false) => "It takes the place of searching ~/.cargo and reading the source of crates.",
-        (true, true, false) => "It takes the place of searching node_modules and ~/.cargo, and of reading .d.ts files and the source of crates.",
-        (false, false, _) => "It takes the place of searching site-packages and reading the source of packages.",
-        (true, false, true) => "It takes the place of searching node_modules and site-packages, and of reading .d.ts files and the source of packages.",
-        (false, true, true) => "It takes the place of searching ~/.cargo and site-packages, and of reading the source of crates and packages.",
-        (true, true, true) => "It takes the place of searching node_modules, ~/.cargo and site-packages, and of reading .d.ts files and the source of crates and packages.",
-    });
+    out.push_str(&instead(packages, crates_too, python_too, go_too));
     Some(out)
 }

@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package, Rust crate or Python package in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
+Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package, Rust crate, Python package or Go module in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
 
 ```text
 $ byheart look bullmq Worker.close RateLimiterOptions
@@ -98,6 +98,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Finds a name by what it does.** `byheart look bullmq "retry a job"` answers with the few declarations that fit these words best. See [Without the name](#without-the-name).
 - **Reads Rust crates, too.** `byheart look <crate> <names>` gives the path for `use`, the methods, how a value is made, and the features a name needs. See [Rust crates](#rust-crates).
 - **And Python packages.** `byheart look <package> <names>` gives the import line, the signature, inherited methods, and the extras a name needs. No Python is started. See [Python packages](#python-packages).
+- **And Go.** `byheart look net/http Client.Do` gives the import line, the signature, fields, promoted methods and how to make a value, for every module in `go.mod` and for Go itself. No Go is started. See [Go packages](#go-packages).
 - **Shows how your project uses it.** The answer has the calls that are already in your code, each with its place, so the next one looks like yours.
 - **Tells what an upgrade changes.** `byheart changed <package>` compares the old and the new version for the names that your code uses, and an agent hears it right after it installed a new major version. See [After an upgrade](#after-an-upgrade).
 - **Says where an option goes.** `RateLimiterOptions` alone does not tell you that it is the `limiter` of a worker. The answer does, down to the call that takes it.
@@ -106,11 +107,11 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Knows which paths load.** An import path that needs a package you do not have is marked, with the name of what is missing.
 - **Three origins.** Every package, imported name, method and version in the written code is *read* (it appeared in a file, a search result or command output), *told* (it was in your prompt or instructions) or *by heart*.
 - **Checks the memory.** What was written by heart is looked up in the packages on disk, down to the exact import path. JavaScript and TypeScript imports are looked up even when the agent had read the name, because it may have read it in an error message.
-- **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too. In Python, a keyword argument that the called function, class or method does not take is told; in Rust, a function or method that a type of a crate does not have.
+- **Checks the calls.** Options and arguments are compared with the installed types by the project's own TypeScript, in plain JavaScript files too. In Python, a keyword argument that the called function, class or method does not take is told; in Rust, a function or method that a type of a crate does not have; in Go, a wrong number of arguments and an unknown field in `pkg.Type{...}`.
 - **Knows what is out of date.** `z.string().email()` still works in Zod 4, and Zod itself says to use `z.email()`. When an agent writes such a thing from memory, it hears what the package says instead.
 - **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first. Methods that no installed package names are only counted: most of them belong to the language.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
-- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on. In Python it goes for every `from package.module import name`, from Python's own modules too. A call that does not fit a Python package or a crate is told in the same moment, with the closest real name.
+- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on. In Python it goes for every `from package.module import name`, from Python's own modules too. In Go it goes for every `pkg.Name` and every import of a module that you have. A call that does not fit a Python package, a crate or a Go package is told in the same moment, with the closest real name.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
 - **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
 - **Opens links, if you ask.** With `--links`, web addresses written from memory are opened. You hear which ones lead nowhere, and what the others are titled.
@@ -158,6 +159,7 @@ byheart look zod ZodError z.email # these names, with all that they need
 byheart look bullmq "retry a job" # what does this, when you do not know its name
 byheart look clap Parser Arg      # a Rust crate, in the version of Cargo.lock
 byheart look httpx Client.get     # a Python package, from the environment of the project
+byheart look net/http Client.Do   # a Go package, in the version of go.mod
 ```
 
 Or look back, in the project your agent just worked in:
@@ -181,7 +183,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module, and a module of Python itself: `byheart look asyncio gather`. If two of them share a name, `npm:name`, `crate:name` or `py:name` picks one. Words in quotes find a name by what it does. `--fetch` reads a package that is not installed |
+| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module, and a module of Python itself: `byheart look asyncio gather`. A Go package goes by its import path: `byheart look github.com/go-chi/chi/v5 Router.Route`. If two of them share a name, `npm:name`, `crate:name`, `py:name` or `go:name` picks one. Words in quotes find a name by what it does. `--fetch` reads a package that is not installed |
 | `byheart changed <package>` | Compares the installed version with the one before, for the names that this project uses. `--from 1.4.0` names the older one. Exits with 1 when something changed, 2 when the two cannot be compared |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
@@ -210,7 +212,7 @@ DefaultJobOptions.backoff  from 'bullmq'  node_modules/bullmq/dist/esm/interface
   backoff?: number | BackoffOptions; // Backoff setting for automatic retries if the job fails
 ```
 
-Real output, shortened. It compares your words with names, parameters, options and doc comments, knows common pairs such as retry and attempts, and gives at most six results, the best first. It works for npm packages, Rust crates and Python packages. It compares words and does not understand them, so other words may find what the first ones did not.
+Real output, shortened. It compares your words with names, parameters, options and doc comments, knows common pairs such as retry and attempts, and gives at most six results, the best first. It works for npm packages, Rust crates, Python packages and Go packages. It compares words and does not understand them, so other words may find what the first ones did not.
 
 ### Several versions in one repository
 
@@ -336,6 +338,63 @@ This covers functions, classes with their fields, and methods of a name that was
 
 Python can make names while it runs, with `setattr`, `__getattr__`, a metaclass or a compiled module without stubs. If one of these may have made a name, the answer says which, and not that the name does not exist. A virtual environment that a tool keeps outside of the project is only found when it is active.
 
+### Go packages
+
+```text
+$ byheart look github.com/jackc/pgx/v5 Conn.BeginTx TxOptions
+github.com/jackc/pgx/v5 v5.14.1  (guides: README.md)
+In code it is called `pgx`
+
+## Conn.BeginTx  import "github.com/jackc/pgx/v5"
+tx.go:127
+// BeginTx starts a transaction with txOptions determining the transaction mode. ...
+func (c *Conn) BeginTx(ctx context.Context, txOptions TxOptions) (Tx, error)
+
+## TxOptions  import "github.com/jackc/pgx/v5"
+tx.go:43
+// goes into: Batch.BeginTx(...); Conn.BeginTx(...); BeginTxFunc(...)
+// TxOptions are transaction modes within a transaction block
+type TxOptions struct {
+  IsoLevel TxIsoLevel
+  AccessMode TxAccessMode
+  DeferrableMode TxDeferrableMode
+  BeginQuery string // BeginQuery is the SQL query that will be executed to begin the transaction. ...
+  CommitQuery string // CommitQuery is the SQL query that will be executed to commit the transaction
+}
+
+## types used above
+// TxIsoLevel  tx.go:14
+// goes into: TxOptions.IsoLevel
+type TxIsoLevel string
+const Serializable TxIsoLevel = "serializable"
+const RepeatableRead TxIsoLevel = "repeatable read"
+...
+```
+
+Real output, shortened. The source is read from your disk. No Go is started and nothing is fetched. If a module is not downloaded yet, the answer names the command that gets it.
+
+- **The version of `go.mod`.** The nearest `go.mod` counts, with `replace`, `vendor/` and `go.work`. The source comes from the module cache, wherever `GOMODCACHE` or `GOPATH` put it.
+- **Go itself.** `byheart look net/http Client.Do` reads the standard library of the Go that `GOROOT`, your PATH or the usual places lead to, or of the newer one that `go.mod` made Go download.
+- **What it is called.** The answer has the import line, and the name in code where it differs from the end of the path.
+- **Types as they are.** Exported fields and methods, those of embedded types with where they come from, type parameters, constants, and the functions that return the type. For an interface it lists what a type needs, and which types of the package have it.
+- **Other packages of the module.** `byheart look github.com/go-chi/chi/v5 Logger` finds the name in `chi/v5/middleware`. Without names, the answer lists the exports and the packages beside them.
+- **Build tags.** Code that is only for another system or needs a tag is marked. `internal` packages are left out for everyone who cannot import them.
+- **Examples.** The shortest `Example` function that the tests of the package have for a name comes along, up to 40 lines of it.
+
+After an edit, the hook compares every import, every `pkg.Name`, the number of arguments of package functions, and the fields in `pkg.Type{...}` with these versions:
+
+```text
+These imports do not match the installed packages:
+- package github.com/go-chi/chi in main.go: go.mod asks for another major version, which has a path of its own. Import `github.com/go-chi/chi/v5`
+- symbol Logger (github.com/go-chi/chi/v5) in main.go: github.com/go-chi/chi/v5 v5.5.0 has no such name. It is in `github.com/go-chi/chi/v5/middleware`
+
+These calls do not fit the installed packages:
+- pgx.Connect in main.go:16: it takes 2 arguments, and 1 is given: func Connect(ctx context.Context, connString string) (*Conn, error)
+- pgx.TxOptions in main.go:17: it has no field `Isolation`. It has `AccessMode`, `BeginQuery`, `CommitQuery`, `DeferrableMode`, `IsoLevel`
+```
+
+It speaks only where it is certain, and stays quiet about a name that a variable may have taken over, dot imports, cgo, modules that are not downloaded and the packages of the project itself. Methods of a value and the types of arguments are left to the Go compiler.
+
 ### After an upgrade
 
 ```text
@@ -355,7 +414,7 @@ Declared as before: FlowProducer, Job, Job.data, Queue.add, Worker.close, Worker
 
 Real output, shortened. A changelog lists everything that changed; this lists what your code will feel, with the place. Lines of the changelog that name something you use come last.
 
-The version before comes from the lock file in your Git history, or from `--from`. Both versions are read from your disk: the older one from `node_modules/.pnpm`, from the caches of npm, Yarn and Bun, from `~/.cargo`, or for a Python package from the caches of uv and pip and from another environment of the project. If it is no longer there, the answer says so, and names a command that gets it without touching your project where there is one. Only declarations are compared. What a function does can change without them.
+The version before comes from the lock file in your Git history, or from `--from`. Both versions are read from your disk: the older one from `node_modules/.pnpm`, from the caches of npm, Yarn and Bun, from `~/.cargo`, from the module cache of Go, or for a Python package from the caches of uv and pip and from another environment of the project. If it is no longer there, the answer says so, and names a command that gets it without touching your project where there is one. Only declarations are compared. What a function does can change without them.
 
 An agent with the hooks of `byheart init` gets the same comparison after a command that moved a package to a new major version, once per session, and only when it matters to the code.
 
@@ -414,7 +473,7 @@ With [Unsaid](https://github.com/pzzaworks/unsaid), the comment also lists what 
 
 `byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. Your other hooks stay as they are, and running it again changes nothing.
 
-From then on, a session in a project with npm packages, a `Cargo.toml` or installed Python packages starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
+From then on, a session in a project with npm packages, a `Cargo.toml`, a `go.mod` or installed Python packages starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
 
 An agent that imports a name from the wrong path reads this right after the edit:
 
@@ -493,7 +552,7 @@ The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote
 
 Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-`look` reads npm packages with type declarations, the source of Rust crates, and the stubs or the source of Python packages. For an npm package without types it reads the parameters, their defaults and the JSDoc comments from the code, and says so. Where an export cannot be followed with certainty, it says where the name stands. `byheart changed` compares npm packages, Rust crates and Python packages. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, in Python and Rust by Byheart itself, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations, the source of Rust crates and Go modules, and the stubs or the source of Python packages. For an npm package without types it reads the parameters, their defaults and the JSDoc comments from the code, and says so. Where an export cannot be followed with certainty, it says where the name stands. `byheart changed` compares npm packages, Rust crates, Python packages and Go modules. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, in Python, Rust and Go by Byheart itself, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

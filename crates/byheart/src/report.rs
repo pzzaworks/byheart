@@ -140,6 +140,8 @@ pub fn sure(item: &Traced) -> bool {
     match language(&item.file) {
         Some(Language::Script) => matches!(item.claim.class, Class::Symbol | Class::Entry),
         Some(Language::Rust | Language::Python) => item.claim.class == Class::Symbol,
+        // A package is a part of a module, and that is asked for in go.mod.
+        Some(Language::Go) => matches!(item.claim.class, Class::Symbol | Class::Package),
         _ => false,
     }
 }
@@ -182,7 +184,10 @@ pub fn verify(works: &mut [Work], repo: &Path, own: &dyn Fn(&str) -> bool) -> Ga
     let mut answer = ask(repo, &files, own, &mut installed);
     let mut others: Vec<&str> = files.into_iter().collect();
     others.sort_unstable();
-    answer.misfits.extend(others.into_iter().flat_map(|file| installed.misfits(file, &|_| true)));
+    for file in others {
+        answer.misfits.extend(installed.strangers(file));
+        answer.misfits.extend(installed.misfits(file, &|_| true));
+    }
     let mut now = Now::new(repo);
     for work in works {
         work.findings.iter_mut().for_each(|finding| judge(finding, &mut now, &mut installed, &answer));

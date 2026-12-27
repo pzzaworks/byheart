@@ -8,6 +8,8 @@ mod crates;
 #[cfg(unix)]
 #[path = "look/fetch.rs"]
 mod fetch;
+#[path = "look/go.rs"]
+mod go;
 #[path = "look/parts.rs"]
 mod parts;
 #[path = "look/python.rs"]

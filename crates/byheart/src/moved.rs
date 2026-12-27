@@ -14,10 +14,10 @@ use semver::Version;
 use crate::exports::manifest;
 use crate::claim::Language;
 use crate::older::{LOCKS, git, locked, whose};
-use crate::{look, python, rust};
+use crate::{go, look, python, rust};
 
 /// What may change a lock file. Cargo does so whenever it builds.
-static INSTALLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:npm|pnpm|yarn|bun)\b[^|;&\n]*\s(?:i|install|add|up|update|upgrade)\b|(?:^|[;&|\n])\s*(?:yarn|bun install)\s*(?:$|[;&|\n])|\buv\s+(?:\S+\s+)*?(?:add|sync|lock|run|install)\b|\bpip3?\s+install\b|\b(?:poetry|pdm)\s+(?:add|update|install|sync|lock)\b|\bcargo\s+(?:\+\S+\s+)?(?:add|update|upgrade|build|check|clippy|test|run|fetch)\b").expect("a valid pattern"));
+static INSTALLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:npm|pnpm|yarn|bun)\b[^|;&\n]*\s(?:i|install|add|up|update|upgrade)\b|(?:^|[;&|\n])\s*(?:yarn|bun install)\s*(?:$|[;&|\n])|\buv\s+(?:\S+\s+)*?(?:add|sync|lock|run|install)\b|\bpip3?\s+install\b|\b(?:poetry|pdm)\s+(?:add|update|install|sync|lock)\b|\bcargo\s+(?:\+\S+\s+)?(?:add|update|upgrade|build|check|clippy|test|run|fetch)\b|\bgo\s+(?:get|mod\s+(?:tidy|edit|vendor|download)|work\s+sync)\b").expect("a valid pattern"));
 
 /// So many packages are told about at once, and in so many characters.
 const PACKAGES: usize = 3;
@@ -37,7 +37,7 @@ struct Move {
 fn breaks(from: &str, to: &str) -> bool {
     // `2.0` and `24.1.0.post1` are versions in Python.
     static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(\d+)\.(\d+)(?:\.(\d+))?").expect("a valid pattern"));
-    let number = |text: &str| Version::parse(text).ok().or_else(|| {
+    let number = |text: &str| Version::parse(text.strip_prefix('v').unwrap_or(text)).ok().or_else(|| {
         let hit = NUMBER.captures(text)?;
         let part = |at: usize| hit.get(at).map_or(Some(0), |part| part.as_str().parse().ok());
         Some(Version::new(part(1)?, part(2)?, part(3)?))
@@ -59,6 +59,7 @@ fn moves(cwd: &Path) -> Vec<Move> {
         let asked: BTreeMap<String, String> = match whose(file) {
             Language::Rust => rust::versions(&folder),
             Language::Python => python::versions(&folder),
+            Language::Go => go::versions(&folder),
             _ => {
                 let own = manifest(&folder);
                 let names = ["dependencies", "devDependencies"].into_iter().filter_map(|key| own[key].as_object()).flat_map(|list| list.keys().cloned());
@@ -71,7 +72,11 @@ fn moves(cwd: &Path) -> Vec<Move> {
             // Several versions of a crate may have been there side by side.
             if let Some(from) = before.last().filter(|_| !before.contains(&to) && before.iter().all(|from| breaks(from, &to))) {
                 // Other packages may have the same name.
-                let name = if whose(file) == Language::Python { format!("py:{name}") } else { name };
+                let name = match whose(file) {
+                    Language::Python => format!("py:{name}"),
+                    Language::Go => format!("go:{name}"),
+                    _ => name,
+                };
                 out.push(Move { folder: folder.clone(), from: from.clone(), name, to });
             }
         }
@@ -132,10 +137,10 @@ mod tests {
 
     #[test]
     fn a_command_that_installs_is_known() {
-        for yes in ["npm i post@2", "npm install", "cd web && pnpm add -D post", "yarn", "yarn add post", "bun install", "npm --prefix web install post", "cargo add post", "cargo +nightly build -q", "pnpm --filter web up post", "uv add post", "uv sync", "uv pip install -U post", "uv --directory web lock --upgrade", "python -m pip install post", "poetry update post"] {
+        for yes in ["npm i post@2", "npm install", "cd web && pnpm add -D post", "yarn", "yarn add post", "bun install", "npm --prefix web install post", "cargo add post", "cargo +nightly build -q", "pnpm --filter web up post", "uv add post", "uv sync", "uv pip install -U post", "uv --directory web lock --upgrade", "python -m pip install post", "poetry update post", "go get example.com/post/v2", "go mod tidy", "cd api && go get -u ./..."] {
             assert!(INSTALLS.is_match(yes), "{yes}");
         }
-        for no in ["npm run build", "npm test", "git add package.json", "yarn build", "ls", "cargo fmt", "echo yarn is fine", "pip list", "uv --version", "poetry show"] {
+        for no in ["npm run build", "npm test", "git add package.json", "yarn build", "ls", "cargo fmt", "echo yarn is fine", "pip list", "uv --version", "poetry show", "go build ./...", "go mod why post"] {
             assert!(!INSTALLS.is_match(no), "{no}");
         }
     }

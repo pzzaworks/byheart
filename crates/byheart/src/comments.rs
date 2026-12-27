@@ -287,7 +287,9 @@ pub fn skip(bytes: &[u8], at: usize, language: Language) -> usize {
             _ => bytes[at + 1..].iter().take(5).skip(1).position(|byte| *byte == b'\'').map_or(at + 1, |end| at + end + 3),
         },
         (b'"' | b'\'', _) => close(at + 1, bytes[at], false),
-        (b'`', Language::Script | Language::Go) => close(at + 1, b'`', true),
+        (b'`', Language::Script) => close(at + 1, b'`', true),
+        // Between these marks of Go nothing has a meaning of its own.
+        (b'`', Language::Go) => after(bytes, at + 1, b"`"),
         // A slash divides behind a value, and opens an expression elsewhere.
         (b'/', Language::Script) if value_begins(bytes, at) => expression(bytes, at),
         _ => at + 1,

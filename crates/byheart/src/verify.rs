@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::changed::mention;
 use crate::calls::Misfit;
 use crate::cargo::{Dep, Lock, deps, manifest, plainly, registry};
-use crate::claim::{Class, Language, claims, comes_with_python, language, package};
+use crate::claim::{Class, Language, claims, comes_with_python, inline, language, package};
 use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, left_out, names, near, plain};
-use crate::origin::{Traced, declared, holds};
+use crate::go::{calls as go_calls, paths as go};
+use crate::origin::{Origin, Traced, declared, holds};
 use crate::own::{above, owns};
 use crate::python::{calls, paths as python};
 use crate::rust::members::{self, Around};
@@ -39,6 +40,8 @@ const MAX_FILES: usize = 4000;
 type Known = Option<Rc<Paths>>;
 /// The same for a Python package.
 type Module = Option<Rc<python::Paths>>;
+/// What code of Go in a folder can import, if it is in a module.
+type Imports = Option<Rc<go::Paths>>;
 
 pub struct Installed {
     repo: PathBuf,
@@ -50,11 +53,13 @@ pub struct Installed {
     crates: RefCell<HashMap<(PathBuf, String), Known>>,
     /// The Python packages that code in a folder imports.
     modules: RefCell<HashMap<(PathBuf, String), Module>>,
+    /// What the Go files of a folder take from others.
+    imports: RefCell<HashMap<PathBuf, Imports>>,
 }
 
 impl Installed {
     pub fn new(repo: &Path) -> Self {
-        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new(), crates: RefCell::default(), modules: RefCell::default() }
+        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new(), crates: RefCell::default(), modules: RefCell::default(), imports: RefCell::default() }
     }
 
     /// The verdict on one claim, seen from the file that makes it.
@@ -76,6 +81,9 @@ impl Installed {
     fn find(&mut self, item: &Traced) -> Verdict {
         let claim = &item.claim;
         let Some(language) = language(&item.file) else { return Verdict::Open };
+        if language == Language::Go {
+            return self.import(item);
+        }
         match claim.class {
             Class::Package => match self.dirs(language, &claim.text, &item.file).first() {
                 Some(dir) => Verdict::Holds(label(dir)),
@@ -155,6 +163,26 @@ impl Installed {
         }
     }
 
+    /// Whether what Go code takes from a package is there.
+    fn import(&self, item: &Traced) -> Verdict {
+        let (Some(paths), file) = (self.imports(&item.file), self.repo.join(&item.file)) else { return Verdict::Open };
+        let end = match (item.claim.class, item.claim.of.as_deref()) {
+            (Class::Package, _) => paths.import(&file, &item.claim.text),
+            (Class::Symbol, Some(of)) => paths.name(&file, of, &item.claim.text),
+            _ => go::End::Unsure,
+        };
+        match end {
+            go::End::Open(module) => Verdict::Holds(module),
+            go::End::Closed(why) => Verdict::Missing(why),
+            go::End::Unsure => Verdict::Open,
+        }
+    }
+
+    fn imports(&self, file: &str) -> Imports {
+        let folder = self.repo.join(file).parent()?.to_path_buf();
+        self.imports.borrow_mut().entry(folder).or_insert_with_key(|folder| crate::go::fits(folder).then(|| Rc::new(go::paths(folder)))).clone()
+    }
+
     /// Follows a Rust path through its crate, as the compiler would.
     fn path(&self, item: &Traced, of: &str) -> Verdict {
         let Some((krate, path)) = self.route(item, of) else { return Verdict::Open };
@@ -204,9 +232,26 @@ impl Installed {
                 };
                 members::unfit(&code, &around, wanted)
             }
+            Some(Language::Go) => self.imports(file).map(|paths| go_calls::unfit(&self.repo.join(file), &code, &paths, wanted)).unwrap_or_default(),
             _ => Vec::new(),
         };
         found.into_iter().map(|one| Misfit { file: file.to_owned(), line: one.line, name: one.name, why: one.why, subagent: None }).collect()
+    }
+
+    /// What a file of Go names that its packages do not have. The names stand all
+    /// over the code, so they are told like calls, with their lines.
+    pub fn strangers(&mut self, file: &str) -> Vec<Misfit> {
+        let Some(code) = (language(file) == Some(Language::Go)).then(|| std::fs::read_to_string(self.repo.join(file)).ok()).flatten() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (claim, line) in inline(file, &code) {
+            let item = Traced { claim, file: file.to_owned(), also: Vec::new(), origin: Origin::Heart, ran: false };
+            if let Verdict::Missing(why) = self.check(&item) {
+                let hint = self.hint(&item).map(|hint| format!(". {hint}")).unwrap_or_default();
+                let name = item.claim.of.map_or(item.claim.text.clone(), |of| format!("{} ({of})", item.claim.text));
+                out.push(Misfit { file: file.to_owned(), line, name, why: why + &hint, subagent: None });
+            }
+        }
+        out
     }
 
     /// The Rust code of the project around a file.
@@ -239,6 +284,13 @@ impl Installed {
         }
         if let (Class::Symbol, Some(of), Some(Language::Python)) = (item.claim.class, item.claim.of.as_deref(), language(&item.file)) {
             return self.modules(&item.file, of)?.hint(of, &item.claim.text);
+        }
+        if language(&item.file) == Some(Language::Go) {
+            let paths = self.imports(&item.file)?;
+            return match item.claim.of.as_deref() {
+                Some(of) => paths.other_name(of, &item.claim.text),
+                None => paths.other_path(&item.claim.text),
+            };
         }
         let of = item.claim.of.as_deref().filter(|_| matches!(item.claim.class, Class::Symbol | Class::Entry) && language(&item.file) == Some(Language::Script))?;
         let name = package(of).unwrap_or(of);

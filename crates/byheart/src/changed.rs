@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::answer::{optional, wide};
+use crate::go;
 use crate::origin::holds;
 use crate::usage::Used;
 
@@ -376,6 +377,13 @@ fn felt(old: &Call, new: &Call) -> Grade {
 fn grade(old: &str, new: &str) -> Grade {
     if old == new {
         return Grade::Same;
+    }
+    if let Some(alike) = go::alike(old, new) {
+        return match alike {
+            go::Alike::Same => Grade::Same,
+            go::Alike::More => Grade::Slight,
+            go::Alike::Not => Grade::Changed,
+        };
     }
     match (call(old), call(new)) {
         (Some(old), Some(new)) => return felt(&old, &new),

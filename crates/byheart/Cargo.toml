@@ -1,6 +1,6 @@
 [package]
 name = "byheart"
-version = "0.5.1"
+version = "0.5.2"
 description = "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them"
 repository = "https://github.com/pzzaworks/byheart"
 homepage = "https://byheart.pzza.works"

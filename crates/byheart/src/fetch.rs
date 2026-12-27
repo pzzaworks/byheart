@@ -19,7 +19,7 @@ use crate::claim::package;
 use crate::older::bytes;
 use crate::own::above;
 use crate::python::plainly;
-use crate::{fence, look, python, rust};
+use crate::{fence, go, look, python, rust};
 
 mod unpack;
 
@@ -416,6 +416,11 @@ fn installed(folder: &Path, wish: &Wish) -> Option<(String, bool)> {
 /// The command with `--fetch`. What the project has installed is read from there,
 /// without the network.
 pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<ExitCode> {
+    // Go keeps what it downloads where it can be read, so that is its own work.
+    // The answer says how when it is not there.
+    if asked.starts_with("go:") || go::is_path(asked) {
+        return look::look(folder, asked, wanted);
+    }
     let wish = wish(folder, asked)?;
     let own = installed(folder, &wish);
     let mark = wish.registry.mark();

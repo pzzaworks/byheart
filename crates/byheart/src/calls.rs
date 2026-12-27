@@ -450,10 +450,25 @@ fn browser(name: &str) -> bool {
     name.starts_with("HTML") || name.ends_with("Event") || matches!(name, "Element" | "EventTarget" | "Node" | "Window" | "Document" | "Object" | "Function" | "String" | "Array" | "Promise" | "Error")
 }
 
+/// The lines that an agent put into a file, or took out of it.
+pub struct Lines<'t>(HashSet<&'t str>);
+
+impl<'t> Lines<'t> {
+    pub fn of(text: &'t str) -> Self {
+        Self(text.lines().map(str::trim).collect())
+    }
+
+    /// Whether this line is one of them, or stands in one.
+    pub fn has(&self, line: &str) -> bool {
+        let line = line.trim();
+        !line.is_empty() && (self.0.contains(line) || self.0.iter().any(|own| holds(own, line)))
+    }
+}
+
 /// Whether the agent wrote this line, seen from everything it put into the file.
 pub fn wrote(added: &str, repo: &Path, file: &str, line: usize) -> bool {
     let code = std::fs::read_to_string(repo.join(file)).unwrap_or_default();
-    code.lines().nth(line - 1).map(str::trim).is_some_and(|line| !line.is_empty() && added.lines().any(|own| own.trim() == line || holds(own, line)))
+    code.lines().nth(line - 1).is_some_and(|line| Lines::of(added).has(line))
 }
 
 #[cfg(test)]

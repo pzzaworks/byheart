@@ -13,6 +13,7 @@ use regex::Regex;
 use crate::answer::wide;
 use crate::claim::{Class, Language, found, language, package};
 use crate::comments::{Tags, read};
+use crate::go::paths as go;
 
 /// Beyond these a file was made by a program, or the project is too large to
 /// be read while someone waits.
@@ -41,6 +42,9 @@ static HELD: LazyLock<Regex> = LazyLock::new(|| regex(r"\bwith\s+(?:await\s+)?([
 static TYPED: LazyLock<Regex> = LazyLock::new(|| regex(r"([A-Za-z_$][\w$]*)[?!]?\s*:\s*([&\w$][\w$.:<>\[\]|&' ]{0,160})"));
 /// What an import takes whole: `import x from`, `* as x` and `x = require(`.
 static WHOLE: LazyLock<Regex> = LazyLock::new(|| regex(r"(?:^import\s+(?:type\s+)?([A-Za-z_$][\w$]*)\s*(?:,|from\b)|\*\s*as\s+([A-Za-z_$][\w$]*)|\b([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:require|import)\s*\()"));
+/// The same in Go: `name := value`, also the first of several.
+static MADE: LazyLock<Regex> = LazyLock::new(|| regex(r"([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s*:?=\s*((?:&\s*)?)([A-Za-z_]\w*)"));
+static NOTED: LazyLock<Regex> = LazyLock::new(|| regex(r"\b([A-Za-z_]\w*)[ \t]+((?:[*\[\]]|map\[\w+\])*[A-Za-z_]\w*\.[A-Za-z_][\w.\[\]*]*)"));
 static OPENS: LazyLock<Regex> = LazyLock::new(|| regex(r"\b(?:import|export|const|let|var|from)\b"));
 
 /// Where a value comes from.
@@ -52,6 +56,8 @@ enum Made {
     Default,
     /// This name of the package, or something that it makes.
     By(String),
+    /// What this function of a Go package gives, whose name tells nothing.
+    Given(String),
 }
 
 impl Made {
@@ -59,7 +65,7 @@ impl Made {
     /// can give anything; a class gives itself.
     fn fits(&self, owner: Option<&str>) -> bool {
         match (self, owner) {
-            (_, None) | (Self::All | Self::Default, _) => true,
+            (_, None) | (Self::All | Self::Default | Self::Given(_), _) => true,
             (Self::By(name), Some(owner)) => name == owner || !name.starts_with(char::is_uppercase),
         }
     }
@@ -111,7 +117,7 @@ pub struct Usage {
 /// The files of the project in one language, without what is ignored.
 fn own(root: &Path, wanted: Language) -> Vec<(PathBuf, String)> {
     let all = Mutex::new(Vec::new());
-    let walk = WalkBuilder::new(root).filter_entry(|entry| !["node_modules", "target", "site-packages"].iter().any(|name| entry.file_name() == *name) && !entry.path().join("pyvenv.cfg").is_file()).build_parallel();
+    let walk = WalkBuilder::new(root).filter_entry(move |entry| !["node_modules", "target", "site-packages"].iter().any(|name| entry.file_name() == *name) && !(wanted == Language::Go && entry.file_name() == "vendor") && !entry.path().join("pyvenv.cfg").is_file()).build_parallel();
     walk.run(|| {
         Box::new(|entry| {
             let Ok(entry) = entry else { return WalkState::Continue };
@@ -164,6 +170,13 @@ impl File {
 
     /// The names that this file has from the package.
     fn import(&mut self, language: Language, called: &str) {
+        if language == Language::Go {
+            for (name, line) in go::imported(&self.code, called) {
+                self.names.insert(name, Made::All);
+                self.imports.push(line);
+            }
+            return;
+        }
         let ours = |path: &str| if language == Language::Script { package(path) == Some(called) } else { path.split([':', '.']).next() == Some(called) };
         for (claim, at) in found(&self.path, &self.code) {
             match claim.class {
@@ -220,7 +233,8 @@ impl File {
     /// The variables and fields that hold something of the package.
     fn hold(&mut self, language: Language) {
         let mut held: HashMap<String, Made> = HashMap::new();
-        for hit in TYPED.captures_iter(&self.bare) {
+        let (typed, value) = if language == Language::Go { (&NOTED, &MADE) } else { (&TYPED, &VALUE) };
+        for hit in typed.captures_iter(&self.bare).filter(|hit| !matches!(&hit[1], "return" | "case" | "range" | "chan" | "func" | "go" | "defer")) {
             let made = WORD.find_iter(&hit[2]).find_map(|word| self.names.get(word.as_str()).filter(|made| !matches!(made, Made::All | Made::Default) || language != Language::Script).map(|made| (word, made)));
             if let Some((word, made)) = made {
                 // `redis::Client` says more than `redis` does.
@@ -232,13 +246,13 @@ impl File {
                 held.insert(hit[1].to_owned(), made);
             }
         }
-        let values = VALUE.captures_iter(&self.bare).filter_map(|hit| Some((hit[1].to_owned(), hit.get(3)?.start())));
+        let values = value.captures_iter(&self.bare).filter_map(|hit| Some((hit[1].to_owned(), hit.get(3)?.start())));
         let with = HELD.captures_iter(&self.bare).filter(|_| language == Language::Python).filter_map(|hit| Some((hit[2].to_owned(), hit.get(1)?.start())));
         for (name, at) in values.chain(with).collect::<Vec<_>>() {
             if self.within(at) {
                 continue;
             }
-            if let Some(made) = self.maker(at) {
+            if let Some(made) = self.maker(language, at) {
                 held.entry(name).or_insert(made);
             }
         }
@@ -250,14 +264,17 @@ impl File {
     }
 
     /// What the value that begins here is made by.
-    fn maker(&self, at: usize) -> Option<Made> {
+    fn maker(&self, language: Language, at: usize) -> Option<Made> {
         let rest = &self.bare[at..];
         let path: Vec<&str> = rest.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | ':'))).next()?.split(['.', ':']).filter(|part| !part.is_empty()).collect();
         let made = self.names.get(*path.first()?)?;
         Some(match made {
             // `redis::Client::open` and `new bullmq.Queue`.
-            Made::All => path[1..].iter().find(|part| part.starts_with(char::is_uppercase)).or(path.get(1)).map_or(Made::All, |part| Made::By((*part).to_owned())),
-            Made::By(_) | Made::Default => made.clone(),
+            Made::All => path[1..].iter().find(|part| part.starts_with(char::is_uppercase)).or(path.get(1)).map_or(Made::All, |part| {
+                let given = language == Language::Go && rest.find(part).is_some_and(|from| rest[from + part.len()..].starts_with(['(', '[']));
+                if given { Made::Given((*part).to_owned()) } else { Made::By((*part).to_owned()) }
+            }),
+            Made::By(_) | Made::Given(_) | Made::Default => made.clone(),
         })
     }
 
@@ -310,7 +327,7 @@ impl File {
                 let mut path: Vec<String> = match made {
                     Made::All => Vec::new(),
                     Made::Default => vec!["default".into()],
-                    Made::By(name) => vec![name.clone()],
+                    Made::By(name) | Made::Given(name) => vec![name.clone()],
                 };
                 if *made == Made::All {
                     // Modules in Rust lead on to the name.
@@ -333,7 +350,7 @@ impl File {
             if self.names.contains_key(&names[0]) {
                 continue;
             }
-            if let Some(Made::By(owner)) = names.last().and_then(|name| held(name)).filter(|made| matches!(made, Made::By(owner) if owner.starts_with(char::is_uppercase))) {
+            if let Some(Made::By(owner) | Made::Given(owner)) = names.last().and_then(|name| held(name)).filter(|made| matches!(made, Made::By(owner) | Made::Given(owner) if owner.starts_with(char::is_uppercase))) {
                 out.push((vec![owner.clone(), word.as_str().to_owned()], place(from)));
             }
         }

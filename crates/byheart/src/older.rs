@@ -13,10 +13,11 @@ use tempfile::TempDir;
 use crate::cargo::Lock;
 use crate::claim::Language;
 use crate::exports::{manifest, plain};
+use crate::go::required;
 use crate::python::plainly;
 
 /// The files that say which version was chosen.
-pub const LOCKS: [&str; 10] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", "uv.lock", "poetry.lock", "pdm.lock", "requirements.txt"];
+pub const LOCKS: [&str; 11] = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "Cargo.lock", "uv.lock", "poetry.lock", "pdm.lock", "requirements.txt", "go.mod"];
 /// So many changes of a lock file are looked at.
 const COMMITS: &str = "40";
 
@@ -24,6 +25,7 @@ const COMMITS: &str = "40";
 pub fn whose(lock: &str) -> Language {
     match lock {
         "Cargo.lock" => Language::Rust,
+        "go.mod" => Language::Go,
         "uv.lock" | "poetry.lock" | "pdm.lock" | "requirements.txt" => Language::Python,
         _ => Language::Script,
     }
@@ -45,6 +47,7 @@ pub fn locked(file: &str, text: &str, name: &str) -> Vec<String> {
         "uv.lock" | "poetry.lock" | "pdm.lock" => python(r#"(?m)^\[\[package\]\]\s*\nname = "([^"\n]+)"\s*\nversion = "([^"\n]+)""#),
         "requirements.txt" => python(r"(?m)^\s*([A-Za-z0-9][\w.-]*)\s*(?:\[[^\]\n]*\])?\s*===?\s*(\d[\w.+!]*)"),
         "Cargo.lock" => Lock::parse(text).find(name).map(|(_, versions)| versions.clone()).unwrap_or_default(),
+        "go.mod" => required(text).remove(name).into_iter().collect(),
         "pnpm-lock.yaml" => all(format!(r"(?m)^\s+'?{quoted}'?:\s*\n\s+specifier:[^\n]*\n\s+version: '?(\d[^\s('_]*)")),
         "yarn.lock" => all(format!(r#"(?m)^"?{quoted}@[^\n]*:\s*\n\s+version:? "?(\d[^\s"]*)"#)),
         "bun.lock" => all(format!(r#"(?m)^\s*"{quoted}": \["{quoted}@(\d[^"]*)""#)),

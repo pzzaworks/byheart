@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::comments::{Plain, Tags, read};
+use crate::go::paths as go;
 use crate::paths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -97,7 +98,7 @@ static LOADED: LazyLock<Regex> = LazyLock::new(|| {
 static PYTHON_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     regex(r"(?m)^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|((?:[^\n(;\\]|\\\r?\n)+))|import[ \t]+([^\n;]+))")
 });
-static GO_IMPORT: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?m)^\s*(?:import\s+)?(?:\w+\s+)?"([\w-]+\.[\w.-]+/[\w./-]+)"\s*$"#));
+static GO_IMPORT: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?m)^\s*(?:import\s+)?(?:[\w.]+\s+)?"([\w-]+\.[\w.-]+/[\w./~-]+)"\s*;?\s*$"#));
 static MANIFEST: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"(?m)^\s*"?(@?[\w./-]+)"?\s*(?::|=)\s*(?:\{[^}\n]*version\s*=\s*)?"([\^~>=<]{0,2}\d+(?:\.\d+){0,2}[\w.+-]*)""#)
 });
@@ -199,8 +200,9 @@ pub fn placed(path: &str, code: &str) -> Vec<(Claim, usize)> {
 
 /// The names that only what is installed can say something about, with their
 /// lines: the paths into crates that Rust code writes without a `use`, whose
-/// first word may also be something that this file cannot show, and what Python
-/// code takes from Python itself.
+/// first word may also be something that this file cannot show, what Python code
+/// takes from Python itself, and what Go code writes behind the name of a
+/// package, which its imports tell elsewhere in the file.
 pub fn inline(path: &str, code: &str) -> Vec<(Claim, usize)> {
     let line = |at: usize| code[..at].matches('\n').count() + 1;
     match language(path) {
@@ -210,6 +212,10 @@ pub fn inline(path: &str, code: &str) -> Vec<(Claim, usize)> {
             let mut out = Vec::new();
             taken(&read(code, Language::Python, Tags::of(path)), &comes_with_python, &mut out);
             return out.into_iter().filter(|(claim, _)| claim.class == Class::Symbol).map(|(claim, at)| (claim, line(at))).collect();
+        }
+        Some(Language::Go) => {
+            let own = go::library(code).into_iter().map(|(import, line)| (Claim::new(Class::Package, &import), line));
+            return own.chain(go::names(path, code).into_iter().map(|(name, import, line)| (Claim::of(Class::Symbol, &name, &import), line))).collect();
         }
         _ => return Vec::new(),
     }

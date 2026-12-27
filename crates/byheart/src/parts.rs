@@ -8,7 +8,7 @@ use ignore::WalkBuilder;
 use serde_json::Value;
 
 use crate::claim::Language;
-use crate::{cargo, python};
+use crate::{cargo, go, python};
 
 /// So many folders down is a part looked for, and among so many folders.
 const DEEP: usize = 4;
@@ -25,7 +25,8 @@ fn is_manifest(name: &str, language: Language) -> bool {
         Language::Script => name == "package.json",
         Language::Rust => name == "Cargo.toml",
         Language::Python => ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"].contains(&name) || name.starts_with("requirements") && name.ends_with(".txt"),
-        Language::Go | Language::Config => false,
+        Language::Go => name == "go.mod",
+        Language::Config => false,
     }
 }
 
@@ -84,7 +85,8 @@ pub fn note(folder: &Path, language: Language, name: &str, version: &str, asked:
         Language::Script => scripts(root, &dirs, name),
         Language::Rust => cargo::parts(&dirs, name),
         Language::Python => python::parts(&dirs, name),
-        Language::Go | Language::Config => Vec::new(),
+        Language::Go => go::parts(&dirs, name),
+        Language::Config => Vec::new(),
     };
     told(root, folder, &parts, version, asked, &std::env::current_dir().and_then(|dir| dir.canonicalize()).unwrap_or_else(|_| folder.to_path_buf()))
 }

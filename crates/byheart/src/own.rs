@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::claim::{Language, package};
 use crate::comments::blank;
+use crate::go::paths as go;
 
 static TRAILING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",(\s*[}\]])").expect("a valid pattern"));
 
@@ -40,7 +41,8 @@ pub fn owns(repo: &Path, language: Language, name: &str, file: &str) -> bool {
             let module = |dir: PathBuf| dir.join(name).with_extension("rs").is_file() || dir.join(name).join("mod.rs").is_file();
             above(repo, file).any(|dir| module(dir.join("src")) || std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|manifest| crate_of(&manifest, name)) || module(dir))
         }
-        Language::Go | Language::Config => false,
+        Language::Go => go::owns(&repo.join(file), name),
+        Language::Config => false,
     }
 }
 

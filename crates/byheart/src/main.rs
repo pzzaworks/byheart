@@ -12,6 +12,7 @@ mod exports;
 mod fence;
 mod fetch;
 mod gate;
+mod go;
 mod guides;
 mod library;
 mod links;
@@ -31,7 +32,8 @@ mod typed;
 mod usage;
 mod verify;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -41,7 +43,7 @@ use agent_sessions::{Action, EventKind, Session, actions, helpers, hook, parse};
 use anyhow::{Context, bail};
 use clap::{Args, Parser, Subcommand};
 
-use calls::{Misfit, wrote};
+use calls::{Lines, Misfit};
 use dated::Dated;
 use origin::{Origin, Traced, instructions, relative, writes};
 use claim::Class;
@@ -103,23 +105,23 @@ enum Command {
         #[command(flatten)]
         which: Which,
     },
-    /// Show what an installed npm package, a crate or a Python package of the project declares, in one answer.
+    /// Show what an installed npm package, a crate, a Python package or a Go package of the project declares, in one answer.
     #[command(after_help = "Exit code: 0 when a name or something that fits was found or none was asked, 1 when none was found, 2 when the package cannot be read.")]
     Look {
-        /// A package or a crate, or an import path such as `msw/node`, `tokio::sync` or `rich.console`. `npm:name`, `crate:name` and `py:name` say which one is meant.
+        /// A package or a crate, or an import path such as `msw/node`, `tokio::sync`, `rich.console` or `net/http`. `npm:name`, `crate:name`, `py:name` and `go:name` say which one is meant.
         package: String,
-        /// Exports, their members as in `Queue.add` or `Runtime::block_on`, options, and types, or in quotes what you want to do, as in "retry a job". Without any, the exports are listed.
+        /// Exports, their members as in `Queue.add`, `Runtime::block_on` or `Client.Do`, options, and types, or in quotes what you want to do, as in "retry a job". Without any, the exports are listed.
         names: Vec<String>,
         /// Read a package that is not installed: `name` or `name@version` is downloaded from npm, crates.io or PyPI into byheart's own cache. Nothing is installed, and nothing of it is run.
         #[arg(long)]
         fetch: bool,
     },
     /// Show what an upgrade of a package changes for the names that this project uses.
-    #[command(after_help = "The older version is read from what npm, pnpm, bun, yarn, Cargo, uv or pip still have on this machine. Exit code: 0 when all is declared as before, 1 when something changed, 2 when the versions cannot be compared.")]
+    #[command(after_help = "The older version is read from what npm, pnpm, bun, yarn, Cargo, uv, pip or Go still have on this machine. Exit code: 0 when all is declared as before, 1 when something changed, 2 when the versions cannot be compared.")]
     Changed {
-        /// A package or a crate that is installed. `npm:name`, `crate:name` and `py:name` say which one is meant.
+        /// A package or a crate that is installed. `npm:name`, `crate:name`, `py:name` and `go:name` say which one is meant.
         package: String,
-        /// The version to compare with. By default the one before, as the lock file in Git has it.
+        /// The version to compare with. By default the one before, as the lock file or the `go.mod` in Git has it.
         #[arg(long)]
         from: Option<String>,
     },
@@ -532,15 +534,17 @@ fn nudge(agent: &str, payload: &str) -> anyhow::Result<Option<String>> {
         // The file has the whole import, of which an edit may show one name.
         let code = std::fs::read_to_string(repo.join(&file)).unwrap_or_default();
         // An edit may only repeat a line, to say where it belongs.
-        let new = |line: usize| wrote(&added, &repo, &file, line) && !wrote(&removed, &repo, &file, line);
+        let (lines_now, put, gone): (Vec<&str>, _, _) = (code.lines().collect(), Lines::of(&added), Lines::of(&removed));
+        let new = |line: usize| lines_now.get(line - 1).is_some_and(|line| put.has(line) && !gone.has(line));
+        let owned: RefCell<HashMap<String, bool>> = RefCell::default();
         let mut seen = HashSet::new();
         // One wrong path may stand before many names.
         let mut same: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (claim, line) in claim::placed(&file, &code).into_iter().chain(claim::inline(&file, &code)) {
             let item = Traced { claim, file: file.clone(), also: Vec::new(), origin: Origin::Heart, ran: false };
             let path = if item.claim.class == claim::Class::Symbol { item.claim.of.as_deref() } else { Some(item.claim.text.as_str()) };
-            let ours = || path.is_some_and(|path| claim::language(&file).is_some_and(|language| own::owns(&repo, language, path, &file)));
-            if !sure(&item) || !new(line) || !seen.insert(item.claim.clone()) || ours() {
+            let ours = || path.is_some_and(|path| *owned.borrow_mut().entry(path.to_owned()).or_insert_with(|| claim::language(&file).is_some_and(|language| own::owns(&repo, language, path, &file))));
+            if !sure(&item) || seen.contains(&item.claim) || !new(line) || !seen.insert(item.claim.clone()) || ours() {
                 continue;
             }
             if let Verdict::Missing(why) = installed.check(&item) {
