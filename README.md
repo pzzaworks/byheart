@@ -546,6 +546,8 @@ Rust crates, ten jobs with Opus 5.6 where the program had to compile and give th
 
 Python packages, five jobs with loro, biscuit-python, whenever, cyclopts and rocksdict, five times each on both sides with Opus 5.6. All 50 programs were right. With Byheart a job took 4.7 steps instead of 7.1, 52 seconds instead of 69, and $0.34 instead of $0.45. Python was started 7.0 times instead of 12.4.
 
+Go modules, five jobs with otter, failsafe-go, huma, biscuit-go and bubbletea 2, three times each on both sides with Opus 5.6. With Byheart all 15 programs were right, without it 14. A job took 99 seconds instead of 202, 12.5 steps instead of 19.7, and $0.56 instead of $0.74.
+
 The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote 597 names, 316 of them by heart. Byheart confirmed 315 in the installed packages, left one open and raised no false alarm. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
 
 ## When to use it
