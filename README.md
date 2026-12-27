@@ -133,7 +133,7 @@ Or with Rust 1.90 or newer:
 cargo install byheart
 ```
 
-To try it once, `npx byheart-cli init` is enough.
+To try it once, run `npx byheart-cli look <package>` in a project that has the package installed.
 
 The crate is on [crates.io](https://crates.io/crates/byheart).
 
