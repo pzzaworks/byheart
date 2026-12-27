@@ -42,10 +42,10 @@ struct Term {
 
 impl Term {
     fn of(name: &str) -> Self {
-        let last = name.rsplit('.').next().unwrap_or(name);
+        let last = name.rsplit(['.', ':']).next().unwrap_or(name);
         let common = last.chars().all(|c| c.is_ascii_lowercase());
         let mut words: Vec<String> = if common { ["`", "("].map(|end| format!("{last}{end}")).into() } else { vec![last.to_owned()] };
-        if name.contains('.') {
+        if name.contains(['.', ':']) {
             // `add(` alone could be anything's.
             words.truncate(usize::from(!common));
             words.push(name.to_owned());
@@ -66,6 +66,14 @@ impl Term {
     }
 }
 
+/// A text that explains a package, or shows how to use it.
+pub struct Document {
+    pub path: PathBuf,
+    pub text: String,
+    /// It has headings. An example is only code.
+    pub prose: bool,
+}
+
 /// The files of a package that are guides, its README last.
 fn files(dir: &Path) -> Vec<PathBuf> {
     let guide = |path: &Path| path.extension().is_some_and(|end| ["md", "mdx", "ts", "tsx"].iter().any(|known| end == *known)) && path.file_name().is_some_and(|name| name != "CHANGELOG.md");
@@ -79,15 +87,18 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// What a package keeps in the places where guides are.
+pub fn documents(dir: &Path) -> Vec<Document> {
+    files(dir).into_iter().filter_map(|path| Some(Document { text: std::fs::read_to_string(&path).ok()?, prose: path.extension().is_some_and(|end| end == "md" || end == "mdx"), path })).collect()
+}
+
 /// The best sections, each with the line that leads to it.
-pub fn sections(dir: &Path, names: &[String], shown: impl Fn(&Path) -> String) -> Vec<Passage> {
+pub fn sections(files: &[Document], names: &[String], shown: impl Fn(&Path) -> String) -> Vec<Passage> {
     let terms: Vec<Term> = names.iter().map(|name| Term::of(name)).collect();
-    let files = files(dir);
     let mut found = Vec::new();
-    for (at, path) in files.iter().enumerate() {
-        let Ok(text) = std::fs::read_to_string(path) else { continue };
+    for (at, Document { text, prose, .. }) in files.iter().enumerate() {
         if terms.iter().any(|term| term.words.iter().any(|word| text.contains(word.as_str()))) {
-            read(at, &text, path.extension().is_some_and(|end| end == "md" || end == "mdx"), &terms, &mut found);
+            read(at, text, *prose, &terms, &mut found);
         }
     }
     // A name that stands everywhere tells no section from another.
@@ -98,7 +109,7 @@ pub fn sections(dir: &Path, names: &[String], shown: impl Fn(&Path) -> String) -
         let score = |section: &Section| -> f64 {
             let named: f64 = section.hits.iter().zip(&weights).map(|((count, title), weight)| weight * (if *count > 0 { 1.0 + 0.25 * (*count).min(4) as f64 } else { 0.0 } + if *title { 2.0 } else { 0.0 })).sum();
             // How it was in another version is seldom the question.
-            let past = files[section.file].to_string_lossy().contains("migrat");
+            let past = files[section.file].path.to_string_lossy().contains("migrat");
             named / (1.0 + section.lines as f64 / 400.0) * if past { 0.4 } else { 1.0 }
         };
         let open = |at: &usize| !taken.contains(at) && taken.iter().filter(|other| found[**other].file == found[*at].file).count() < PER_FILE;
@@ -108,8 +119,8 @@ pub fn sections(dir: &Path, names: &[String], shown: impl Fn(&Path) -> String) -
         }
         taken.insert(best);
         let section = &found[best];
-        let head = format!("{}:{}  {} ({} lines)", shown(&files[section.file]), section.line, section.title, section.lines);
-        out.push(Passage { head, text: passage(&files[section.file], section) });
+        let head = format!("{}:{}  {} ({} lines)", shown(&files[section.file].path), section.line, section.title, section.lines);
+        out.push(Passage { head, text: passage(&files[section.file].text, section) });
         // The next one should rather say something about the other names.
         section.hits.iter().zip(&mut weights).filter(|((count, _), _)| *count > 0).for_each(|(_, weight)| *weight *= 0.6);
     }
@@ -117,8 +128,7 @@ pub fn sections(dir: &Path, names: &[String], shown: impl Fn(&Path) -> String) -
 }
 
 /// What a section says, without its title.
-fn passage(file: &Path, section: &Section) -> String {
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+fn passage(text: &str, section: &Section) -> String {
     let skip = section.line - usize::from(!section.title.starts_with('#'));
     let lines: Vec<&str> = text.lines().skip(skip).take(section.line - 1 + section.lines - skip).collect();
     let mut out: Vec<String> = Vec::new();
@@ -181,7 +191,7 @@ mod tests {
         write("ai-docs/10_run.ts", "/**\n * @title Run it\n */\nstart({ needsApproval: 1 })\n");
         write("README.md", "# Tiny\n\nIt adds. add up.\n");
         write("CHANGELOG.md", "# needsApproval\n");
-        let of = |names: &[&str]| sections(dir.path(), &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), |path| path.strip_prefix(dir.path()).unwrap().display().to_string());
+        let of = |names: &[&str]| sections(&documents(dir.path()), &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), |path| path.strip_prefix(dir.path()).unwrap().display().to_string());
         let heads = |names: &[&str]| of(names).into_iter().map(|passage| passage.head).collect::<Vec<_>>();
         assert_eq!(heads(&["Tool.needsApproval"]), ["docs/tools.mdx:9  ## Tool approval (14 lines)", "ai-docs/10_run.ts:1  Run it (4 lines)"]);
         let said: Vec<String> = of(&["needsApproval"]).into_iter().map(|passage| passage.text).collect();

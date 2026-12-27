@@ -9,46 +9,25 @@ use anyhow::bail;
 use ignore::WalkBuilder;
 use serde_json::Value;
 
+use crate::answer::{BODY, Declared, LINES, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional};
 use crate::claim::package;
 use crate::declare::{Code, Kind, Sort};
 use crate::exports::{Entry, entry, for_one_runtime, left_out, manifest, near, plain, target};
-use crate::guides::{self, Passage};
+use crate::guides;
 use crate::library::{Found, Library, Role, Space, declares, distinct};
 use crate::origin::holds;
 use crate::own::above;
-use crate::show::{Measure, SENTENCE, WHOLE as WORDS, about, beside, body, defines, lines};
+use crate::rust;
+use crate::show::{Measure, SENTENCE, about, beside, body, defines, lines};
 
-/// Agents put longer output in a file, and reading that costs them a step.
-const MOST: usize = 27_000;
-/// Left free for the line that says what is missing.
-const TAIL: usize = 900;
 /// Some agents go on to read the source of a package from top to bottom to be sure.
 const ENOUGH: &str = "\n// Read from the installed package just now; the .d.ts files say no more about these names. This is enough to write the code, so write it. Open the source for one question that is still open, not to confirm this.\n";
-/// What the types behind the asked names get, by how much they matter. The
-/// rest of them are only named.
-const USED: [usize; 4] = [12_000, 4_000, 4_000, 0];
-/// A short answer gives every type behind it until it is this long.
-const EASY: usize = 11_000;
-const USED_LINES: usize = 60;
-/// A declaration of so many characters may come with its whole comments.
-const SHORT: usize = 3_000;
-/// These comments may take so much from the types behind the asked names.
-const WORDY: usize = 5_000;
-/// What is longer and no list of options gives up its comments for them.
-const LONG: usize = 700;
-/// What the code of the asked names and the guides may add, as far as the
-/// declarations leave room.
-const MORE: usize = 11_000;
-/// Lines of code that are given for one name.
-const BODY: usize = 45;
 /// From so many names on, the folder of their files is told only once.
 const MANY: usize = 8;
 /// A namespace is shown whole when it is no longer than this, and when the
 /// answer has the room.
 const WHOLE: usize = 7_000;
 const ROOM: usize = 16_000;
-/// Lines of one asked declaration, at first and when that is too much.
-const LINES: [usize; 8] = [400, 110, 60, 40, 25, 15, 8, 3];
 /// More files than this that hold a name are not told apart by reading them.
 const FILES: usize = 40;
 
@@ -70,47 +49,6 @@ struct Installed {
     scripts: BTreeMap<PathBuf, String>,
 }
 
-/// One asked name, or one type that goes with them.
-struct Piece {
-    name: String,
-    head: String,
-    parts: Vec<Part>,
-    asked: bool,
-    /// How much a type behind the names matters, from 0 on.
-    rank: usize,
-    measure: Measure,
-    /// Too much for this answer: only its name is told.
-    named: bool,
-}
-
-struct Part {
-    /// Lines that stand before the declaration.
-    before: Vec<String>,
-    found: Found,
-}
-
-impl Piece {
-    fn text(&self) -> String {
-        let mut out = self.head.clone();
-        let mut said = None;
-        for part in &self.parts {
-            part.before.iter().for_each(|line| out.push_str(&format!("{line}\n")));
-            // Overloads mostly repeat what the first one says.
-            let about = about(&part.found, self.measure.docs);
-            if about != said && about.as_deref() != part.found.item().map(|item| item.name.as_str()) {
-                about.iter().for_each(|about| out.push_str(&format!("// {about}\n")));
-                said = about;
-            }
-            lines(&part.found, self.measure, said.as_deref()).iter().for_each(|line| out.push_str(&format!("{line}\n")));
-        }
-        out
-    }
-
-    fn long(&self) -> usize {
-        self.parts.iter().map(|part| lines(&part.found, Measure { lines: usize::MAX, ..self.measure }, None).len()).max().unwrap_or_default()
-    }
-}
-
 /// The folders whose `node_modules` code in this folder can use, nearest
 /// first. Someone who stands inside a package asks for the project around it.
 fn homes(folder: &Path) -> Vec<PathBuf> {
@@ -125,19 +63,49 @@ fn homes(folder: &Path) -> Vec<PathBuf> {
 
 /// Whether the project of this folder has packages to look at.
 pub fn has_packages(folder: &Path) -> bool {
-    let lists = |dir: &Path| ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().any(|key| manifest(dir)[key].as_object().is_some_and(|map| !map.is_empty()));
     let dirs: Vec<PathBuf> = above(folder, "package.json").collect();
-    dirs.iter().any(|dir| lists(dir)) && dirs.iter().any(|dir| dir.join("node_modules").is_dir())
+    dirs.iter().any(|dir| lists(dir, None)) && dirs.iter().any(|dir| dir.join("node_modules").is_dir())
 }
 
-/// The command. What it finds goes to standard output.
-pub fn look(folder: &Path, path: &str, wanted: &[String]) -> anyhow::Result<ExitCode> {
-    let path = path.trim_end_matches('/');
-    let Some(name) = package(path).filter(|name| plain(name) && !name.contains("..")) else { bail!("`{path}` is not the name of an installed package") };
-    let homes = homes(folder);
-    let Some(top) = homes.iter().find(|home| home.join("node_modules").join(name).is_dir()) else { bail!("{name} is not installed in {}", folder.display()) };
+/// The command. It looks for an npm package and for a crate of this name.
+pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<ExitCode> {
+    let (npm, crates) = (asked.strip_prefix("npm:"), asked.strip_prefix("crate:"));
+    let path = npm.or(crates).unwrap_or(asked).trim_end_matches('/');
+    let name = package(path).filter(|name| plain(name) && !name.contains(".."));
+    let top = name.filter(|_| crates.is_none()).and_then(|name| homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()));
+    let mut note = String::new();
+    if let (Some(name), Some(top)) = (name, &top) {
+        // Of two with this name, the one that the project asks for itself is
+        // meant. The other may only have come along.
+        let ours = [top.clone()].into_iter().chain(above(folder, "package.json")).any(|dir| lists(&dir, Some(name)));
+        match (ours, if npm.is_none() { rust::asks(folder, path) } else { None }) {
+            (_, None) => return look_at(folder, top, name, path, wanted, ""),
+            (true, Some(false)) => return look_at(folder, top, name, path, wanted, &format!("There is a crate of this name here, too: byheart look crate:{path}\n")),
+            (false, Some(true)) => note = format!("There is an npm package of this name here, too: byheart look npm:{path}\n"),
+            _ => bail!("{path} is an npm package and a crate here. Ask for one of them: byheart look npm:{path}, or byheart look crate:{path}"),
+        }
+    }
+    match if npm.is_some() { rust::Found::No(BTreeSet::new()) } else { rust::open(folder, path)? } {
+        rust::Found::Here(reader) => Ok(reader.look(wanted, &note)),
+        rust::Found::Away(which) => bail!("{which} is locked but not downloaded, so there is nothing to read. `cargo fetch` gets it"),
+        rust::Found::No(known) => {
+            let Some(name) = name else { bail!("`{path}` is not the name of an installed package") };
+            let close = near(&known, name);
+            bail!("{name} is not installed in {}{}", folder.display(), if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) })
+        }
+    }
+}
+
+/// Whether a manifest asks for this package, or for any.
+fn lists(dir: &Path, name: Option<&str>) -> bool {
+    let own = manifest(dir);
+    ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].iter().filter_map(|key| own[key].as_object()).any(|map| name.map_or(!map.is_empty(), |name| map.contains_key(name)))
+}
+
+/// What an npm package has. It goes to standard output.
+fn look_at(folder: &Path, top: &Path, name: &str, path: &str, wanted: &[String], note: &str) -> anyhow::Result<ExitCode> {
     let mut installed = Installed::open(top, name, path)?;
-    let mut head = installed.head();
+    let mut head = installed.head() + note;
     if top != folder {
         head.push_str(&format!("Paths are seen from {}\n", top.display()));
     }
@@ -166,6 +134,29 @@ pub fn look(folder: &Path, path: &str, wanted: &[String]) -> anyhow::Result<Exit
     let (text, found) = installed.answer(&head, path, &names);
     print!("{text}");
     Ok(if found { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
+impl Declared for Found {
+    fn name(&self) -> Option<&str> {
+        self.item().map(|item| item.name.as_str())
+    }
+
+    fn about(&self, docs: usize) -> Option<String> {
+        about(self, docs)
+    }
+
+    fn lines(&self, measure: Measure, told: Option<&str>) -> Vec<String> {
+        lines(self, measure, told)
+    }
+
+    fn size(&self) -> usize {
+        self.tokens().len()
+    }
+
+    fn rest(&self, shown: usize) -> String {
+        let (file, tokens) = (&self.space().file, self.tokens());
+        format!("sed -n '{},{}p' '{}'", file.code.line(tokens.start) + shown, file.code.line(tokens.end.saturating_sub(1)), file.path.display())
+    }
 }
 
 /// An asked name, with what was found and how to call that.
@@ -852,14 +843,14 @@ impl Installed {
 
     /// Everything about the asked names, and whether there was any of it.
     fn answer(&mut self, head: &str, path: &str, names: &[String]) -> (String, bool) {
-        let (mut pieces, mut asked, mut any): (Vec<Piece>, Vec<Found>, bool) = (Vec::new(), Vec::new(), false);
+        let (mut pieces, mut asked, mut any): (Vec<Piece<Found>>, Vec<Found>, bool) = (Vec::new(), Vec::new(), false);
         // The namespaces among them, by the piece that names what they hold.
         let mut spaces: Vec<(usize, Space)> = Vec::new();
         for want in names {
             let hit = self.find(want);
             any |= !hit.missing;
             let mut head = format!("\n{}\n", hit.head);
-            let mut parts: Vec<Part> = Vec::new();
+            let mut parts: Vec<Part<Found>> = Vec::new();
             // Two names may stand for one thing.
             if let Some(first) = hit.found.first()
                 && let Some(known) = pieces.iter().find(|piece| piece.parts.len() == hit.found.len() && piece.parts.iter().zip(&hit.found).all(|(part, found)| part.found.place() == found.place()))
@@ -879,7 +870,7 @@ impl Installed {
                     continue;
                 }
                 let mut before = Vec::new();
-                let same = |part: &&mut Part| part.found.space().file.path == found.space().file.path && !hit.by;
+                let same = |part: &&mut Part<Found>| part.found.space().file.path == found.space().file.path && !hit.by;
                 let place = self.place(&found);
                 match parts.iter_mut().find(same).and_then(|part| part.before.first_mut()) {
                     // An interface comes with its value, which has the code.
@@ -917,15 +908,15 @@ impl Installed {
         } else {
             head.to_owned()
         };
-        let guides = guides::sections(&self.dir, names, |path| self.shown(path));
+        let guides = guides::sections(&guides::documents(&self.dir), names, |path| self.shown(path));
         let named = asked.iter().take(pieces.iter().filter(|piece| piece.asked).map(|piece| piece.parts.len()).sum()).cloned().collect::<Vec<_>>();
         let mut bodies: Vec<String> = Vec::new();
         named.iter().filter_map(|found| self.body(found)).for_each(|body| if !bodies.contains(&body) { bodies.push(body) });
-        (fit(head, path, pieces, &guides, &bodies), any)
+        (fit(head, path, pieces, &guides, &[("how it is written", bodies)], ENOUGH), any)
     }
 
     /// Shows what a small namespace holds instead of its names alone.
-    fn unfold(&mut self, pieces: &mut [Piece], spaces: &[(usize, Space)]) -> Vec<Found> {
+    fn unfold(&mut self, pieces: &mut [Piece<Found>], spaces: &[(usize, Space)]) -> Vec<Found> {
         let mut out = Vec::new();
         for (at, space) in spaces {
             let names = self.library.names(space);
@@ -933,7 +924,7 @@ impl Installed {
                 continue;
             }
             let found: Vec<Found> = names.into_iter().filter(|(name, _)| name != "default").flat_map(|(name, _)| self.library.exported(space, &name)).filter(|found| space_of(found).is_none()).collect();
-            let parts: Vec<Part> = distinct(found).into_iter().map(|found| Part { before: Vec::new(), found }).collect();
+            let parts: Vec<Part<Found>> = distinct(found).into_iter().map(|found| Part { before: Vec::new(), found }).collect();
             let whole = Piece { name: String::new(), head: String::new(), parts, asked: true, rank: 0, measure: Measure { docs: SENTENCE, lines: 40, wide: 600 }, named: false };
             let size = whole.text().chars().count();
             if size <= WHOLE && size + pieces.iter().map(|piece| piece.text().chars().count()).sum::<usize>() <= ROOM {
@@ -1043,11 +1034,6 @@ fn takes(code: &Code, open: usize) -> String {
     names.map(|part| part.into_iter().find(|at| code.kind(*at) == Some(Kind::Word) || code.is(*at, b'{')).map_or("...", |at| if code.is(at, b'{') { "{...}" } else { code.word(at) })).collect::<Vec<_>>().join(", ")
 }
 
-/// Whether a type is named like the options of something.
-fn optional(name: &str) -> bool {
-    ["Options", "Option", "Opts", "Params", "Config", "Configuration", "Settings", "Init", "Props", "Args", "Input"].iter().any(|end| name.ends_with(end))
-}
-
 /// An interface with nothing in it, which only sets types apart.
 fn empty(found: &Found) -> bool {
     found.item().is_some_and(|item| item.sort == Sort::Interface && !found.space().file.code.members(item.body.clone()).iter().any(|member| !member.hidden && !member.name.is_empty() && !member.name.starts_with('[')))
@@ -1068,20 +1054,8 @@ fn helper(found: &Found) -> bool {
     code.is(item.body.start, b'{') && code.is(item.body.start + 1, b'[') && code.word(item.body.start + 3) == "in"
 }
 
-/// Names like this one, or with this one in them.
-fn close(names: &BTreeSet<String>, wanted: &str) -> Vec<String> {
-    let low = wanted.to_lowercase();
-    let mut out: Vec<String> = names.iter().filter(|name| name.to_lowercase() == low && plain(name)).cloned().collect();
-    near(names, wanted).into_iter().for_each(|name| if !out.contains(&name) { out.push(name) });
-    let mut holding: Vec<&String> = names.iter().filter(|name| plain(name) && low.len() > 2 && (name.to_lowercase().contains(&low) || (name.len() > 3 && low.contains(&name.to_lowercase())))).collect();
-    holding.sort_by_key(|name| name.len().abs_diff(wanted.len()));
-    holding.into_iter().for_each(|name| if !out.contains(name) { out.push(name.clone()) });
-    out.truncate(8);
-    out
-}
-
 /// The folder that all the files of the asked names are in, with its `/`.
-fn shared(pieces: &[Piece]) -> Option<String> {
+fn shared(pieces: &[Piece<Found>]) -> Option<String> {
     let lines = pieces.iter().filter(|piece| piece.asked).flat_map(|piece| &piece.parts).filter_map(|part| part.before.first());
     let mut files = lines.flat_map(|line| line.split("  code: ")).filter(|file| file.contains('/'));
     let first = files.next()?;
@@ -1094,193 +1068,8 @@ fn shared(pieces: &[Piece]) -> Option<String> {
     folder.contains("node_modules/").then(|| folder.to_owned())
 }
 
-/// Lets short declarations say all that their comments do, options before the
-/// rest and the shortest first, in so many more characters.
-fn enrich(pieces: &mut [Piece], texts: &mut [String], sizes: &mut [usize], most: usize) {
-    let mut order: Vec<usize> = (0..pieces.len()).filter(|at| sizes[*at] <= SHORT && pieces[*at].measure.docs == SENTENCE).collect();
-    order.sort_by_key(|at| (!optional(&pieces[*at].name), sizes[*at]));
-    let mut spent = 0;
-    for at in order {
-        pieces[at].measure.docs = WORDS;
-        let text = pieces[at].text();
-        let more = text.chars().count().saturating_sub(sizes[at]);
-        if spent + more > most {
-            pieces[at].measure.docs = SENTENCE;
-            continue;
-        }
-        spent += more;
-        sizes[at] += more;
-        texts[at] = text;
-    }
-}
-
-/// Puts the pieces together in as many characters as an agent is shown at
-/// once. What has to go goes in this order: the doc comments of long classes,
-/// the types behind the asked names, the ends of long declarations. An asked name always stays.
-fn fit(head: &str, path: &str, mut pieces: Vec<Piece>, passages: &[Passage], bodies: &[String]) -> String {
-    let size = |text: &str| text.chars().count();
-    let guides = &if passages.is_empty() { String::new() } else { format!("\n## in its guides\n{}\n", passages.iter().map(|passage| passage.head.as_str()).collect::<Vec<_>>().join("\n")) };
-    let mut texts: Vec<String> = pieces.iter().map(Piece::text).collect();
-    // Types that are only named cost their names.
-    let mut sizes: Vec<usize> = texts.iter().map(|text| size(text)).collect();
-    let room = MOST - TAIL - size(head) - size(guides);
-    let used = pieces.iter().position(|piece| !piece.asked).unwrap_or(pieces.len());
-    let mut mute = false;
-    // A long class says little of each method; a few options say what matters.
-    let mut order: Vec<usize> = (0..used).collect();
-    order.sort_by_key(|at| (optional(&pieces[*at].name), std::cmp::Reverse(sizes[*at])));
-    for at in order {
-        let all: usize = sizes[..used].iter().sum();
-        let yields = !optional(&pieces[at].name) && sizes[at] > LONG;
-        if all + if yields { WORDY } else { 0 } <= room {
-            continue;
-        }
-        pieces[at].measure.docs = 0;
-        mute = true;
-        texts[at] = pieces[at].text();
-        sizes[at] = size(&texts[at]);
-    }
-    let free = room.saturating_sub(sizes[..used].iter().sum());
-    enrich(&mut pieces[..used], &mut texts, &mut sizes, free.min(WORDY));
-    let mut spent = [0; USED.len()];
-    let asked: usize = pieces.iter().zip(&sizes).filter(|(piece, _)| piece.asked).map(|(_, size)| size).sum();
-    for (at, piece) in pieces.iter_mut().enumerate().filter(|(_, piece)| !piece.asked) {
-        // Where the first ones were enough to read, the last ones stay away.
-        let all: usize = spent.iter().sum();
-        let before = if piece.rank >= 2 { all } else { spent[piece.rank] };
-        let fits = before + sizes[at] <= USED[piece.rank] || asked + all + sizes[at] <= EASY;
-        if (before > 0 || piece.rank == 3) && !fits {
-            piece.named = true;
-            texts[at] = String::new();
-            sizes[at] = 0;
-        }
-        spent[piece.rank] += sizes[at];
-    }
-    let mut total: usize = sizes.iter().sum();
-    // From the last type to the first: first what is said of it, then all of it.
-    for bare in [false, true] {
-        for at in (used..pieces.len()).rev() {
-            if total <= room {
-                break;
-            }
-            if pieces[at].named {
-                continue;
-            }
-            pieces[at].measure.docs = 0;
-            pieces[at].named = bare;
-            mute |= !bare;
-            texts[at] = if bare { String::new() } else { pieces[at].text() };
-            total = total - sizes[at] + size(&texts[at]);
-            sizes[at] = size(&texts[at]);
-        }
-    }
-    // What is longer than the first measure is cut from the start.
-    let mut cut: BTreeSet<usize> = (0..used).filter(|at| pieces[*at].long() > pieces[*at].measure.lines + 1).collect();
-    for step in LINES.iter().skip(1) {
-        let mut order: Vec<usize> = (0..used).collect();
-        order.sort_by_key(|at| std::cmp::Reverse(sizes[*at]));
-        for at in order {
-            if total <= room {
-                break;
-            }
-            if pieces[at].long() > *step + 1 {
-                pieces[at].measure.lines = *step;
-                pieces[at].measure.wide = if *step < 40 { 300 } else { 600 };
-                texts[at] = pieces[at].text();
-                total = total - sizes[at] + size(&texts[at]);
-                sizes[at] = size(&texts[at]);
-                cut.insert(at);
-            }
-        }
-    }
-    // With room to spare, more of them do.
-    enrich(&mut pieces[..used], &mut texts, &mut sizes, room.saturating_sub(total));
-    let mut out = head.to_owned();
-    let mut over: Vec<&str> = Vec::new();
-    for (at, text) in texts.iter().enumerate().take(used) {
-        let used = size(&out) + size(guides);
-        if used + size(text) <= MOST - TAIL {
-            out.push_str(text);
-        } else {
-            over.push(&pieces[at].name);
-        }
-    }
-    texts[used..].iter().filter(|text| !text.is_empty()).for_each(|text| out.push_str(text));
-    // The first few say where to go on; a long list would only be noise.
-    let names = |list: &[&str]| -> String {
-        let (mut out, mut length): (Vec<&str>, usize) = (Vec::new(), 0);
-        for name in list {
-            length += name.len() + 2;
-            if length > 160 {
-                break;
-            }
-            out.push(*name);
-        }
-        let more = list.len() - out.len();
-        out.join(" ") + &if more > 0 { format!(" (and {more} more)") } else { String::new() }
-    };
-    let mut rest: Vec<&str> = Vec::new();
-    let mut behind: Vec<&Piece> = pieces.iter().filter(|piece| piece.named && piece.rank < 3).collect();
-    behind.sort_by_key(|piece| !(piece.rank == 0 || optional(&piece.name)));
-    behind.iter().map(|piece| piece.name.as_str()).for_each(|name| if !rest.contains(&name) { rest.push(name) });
-    let mut left: Vec<String> = Vec::new();
-    if !over.is_empty() {
-        left.push(format!("the names that did not fit: byheart look {path} {}", names(&over)));
-    }
-    if !cut.is_empty() {
-        let long: Vec<&str> = cut.iter().map(|at| pieces[*at].name.as_str()).collect();
-        let only = &pieces[*cut.first().expect("not empty")];
-        // Asked for alone, it would be cut again.
-        match only.parts.iter().max_by_key(|part| part.found.tokens().len()).filter(|_| used == 1) {
-            Some(Part { found, .. }) => {
-                let (file, tokens) = (&found.space().file, found.tokens());
-                let (from, to) = (file.code.line(tokens.start) + only.measure.lines, file.code.line(tokens.end.saturating_sub(1)));
-                left.push(format!("the end of {}: sed -n '{from},{to}p' '{}'", only.name, file.path.display()));
-            }
-            None => left.push(format!("the ends of long declarations: byheart look {path} {}", names(&long[..1]))),
-        }
-    }
-    if !rest.is_empty() {
-        left.push(format!("more types: byheart look {path} {}", names(&rest)));
-    }
-    if mute {
-        left.push("some doc comments".into());
-    }
-    // What the declarations left free goes to how it works: the code first, but
-    // no more than half of it, then the guides.
-    let mut spare = (MOST - TAIL).saturating_sub(size(&out) + size(guides)).min(MORE);
-    let half = spare / 2;
-    let mut code = String::new();
-    for body in bodies {
-        if size(&code) + size(body) <= half {
-            code.push_str(body);
-        }
-    }
-    if !code.is_empty() {
-        spare = spare.saturating_sub(size(&code) + 20);
-        out.push_str(&format!("\n## how it is written\n{code}"));
-    }
-    if !passages.is_empty() {
-        out.push_str("\n## in its guides\n");
-        for passage in passages {
-            out.push_str(&format!("{}\n", passage.head));
-            let long = size(&passage.text) + 2;
-            if !passage.text.is_empty() && long <= spare {
-                spare -= long;
-                out.push_str(&format!("{}\n\n", passage.text));
-            }
-        }
-    }
-    if !left.is_empty() {
-        out.push_str(&format!("\n// Left out: {}\n", left.join("; ")));
-    }
-    out.push_str(ENOUGH);
-    out
-}
-
 /// The packages that the project of this folder asks for, as they are installed.
 fn versions(folder: &Path) -> String {
-    const NAMED: usize = 40;
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     for dir in above(folder, "package.json") {
         let own = manifest(&dir);
@@ -1293,24 +1082,47 @@ fn versions(folder: &Path) -> String {
             }
         }
     }
-    let more = out.len().saturating_sub(NAMED);
-    let named: Vec<String> = out.into_iter().take(NAMED).map(|(name, version)| format!("{name} {version}")).collect();
-    if named.is_empty() { String::new() } else { format!("Installed here: {}{}. Answer and write for these versions; what you remember may be of another one.\n", named.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }
+    named("Installed here", out)
+}
+
+/// Packages with their versions, on one line.
+fn named(title: &str, all: BTreeMap<String, String>) -> String {
+    const NAMED: usize = 40;
+    let more = all.len().saturating_sub(NAMED);
+    let named: Vec<String> = all.into_iter().take(NAMED).map(|(name, version)| format!("{name} {version}")).collect();
+    if named.is_empty() { String::new() } else { format!("{title}: {}{}. Answer and write for these versions; what you remember may be of another one.\n", named.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }
 }
 
 /// What an agent hears as its session starts, in a project with packages.
 pub fn announcement(folder: &Path) -> Option<String> {
-    if !has_packages(folder) {
+    let (packages, crates) = (has_packages(folder), rust::versions(folder));
+    let crates_too = !crates.is_empty();
+    if !packages && !crates_too {
         return None;
     }
     // An agent can only run what its shell finds.
     let known = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).any(|dir| dir.join("byheart").is_file());
     let program = if known { "byheart".to_owned() } else { std::env::current_exe().ok()?.display().to_string() };
-    Some(format!(
-        "{}Before you use an installed npm package, run `{program} look <package> <names>`. It prints what the installed version declares for all of them at once: import path, signature, every option with what it does, what is deprecated, where it is declared, how it is written when that is short, and what the guides of the package say about it.\n\
-         Ask for everything you need in one call, members and types too: `{program} look bullmq Worker Queue.add JobsOptions`. Without names it lists the exports.\n\
-         Give it a call of its own, and another package another call at the same time. One answer fills nearly all that you are shown of a result, so with a second command on the same line you would have to read it from a file.\n\
-         It takes the place of searching node_modules and reading .d.ts files.",
-        versions(folder)
-    ))
+    let mut out = versions(folder);
+    if packages {
+        out.push_str(&format!(
+            "Before you use an installed npm package, run `{program} look <package> <names>`. It prints what the installed version declares for all of them at once: import path, signature, every option with what it does, what is deprecated, where it is declared, how it is written when that is short, and what the guides of the package say about it.\n\
+             Ask for everything you need in one call, members and types too: `{program} look bullmq Worker Queue.add JobsOptions`. Without names it lists the exports.\n"
+        ));
+    }
+    if crates_too {
+        out.push_str(&named("Crates here", crates));
+        out.push_str(&format!(
+            "Before you use a crate, run `{program} look <crate> <names>`{}. It prints what the locked version declares for all of them at once: the path to `use`, signature, fields and methods, how to make one, the feature it needs and whether that is on here, what is deprecated, and an example from its docs.\n\
+             Ask for everything you need in one call, methods and modules too: `{program} look tokio spawn mpsc::channel Runtime::block_on`. Without names it lists what is public.\n",
+            if packages { ", too" } else { "" }
+        ));
+    }
+    out.push_str("Give it a call of its own, and another package another call at the same time. One answer fills nearly all that you are shown of a result, so with a second command on the same line you would have to read it from a file.\n");
+    out.push_str(match (packages, crates_too) {
+        (true, false) => "It takes the place of searching node_modules and reading .d.ts files.",
+        (false, _) => "It takes the place of searching ~/.cargo and reading the source of crates.",
+        (true, true) => "It takes the place of searching node_modules and ~/.cargo, and of reading .d.ts files and the source of crates.",
+    });
+    Some(out)
 }

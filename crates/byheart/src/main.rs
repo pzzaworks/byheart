@@ -1,6 +1,8 @@
 //! byheart: which parts of an agent's code it read, and which it remembered.
 
+mod answer;
 mod calls;
+mod cargo;
 mod claim;
 mod comments;
 mod dated;
@@ -14,6 +16,7 @@ mod look;
 mod origin;
 mod own;
 mod report;
+mod rust;
 mod show;
 mod typed;
 mod verify;
@@ -90,12 +93,12 @@ enum Command {
         #[command(flatten)]
         which: Which,
     },
-    /// Show what an installed npm package declares, in one answer.
+    /// Show what an installed npm package or a crate of the project declares, in one answer.
     #[command(after_help = "Exit code: 0 when a name was found or none was asked, 1 when none was found, 2 when the package cannot be read.")]
     Look {
-        /// A package, or an import path such as `msw/node`.
+        /// A package or a crate, or an import path such as `msw/node` or `tokio::sync`. `npm:name` and `crate:name` say which of two is meant.
         package: String,
-        /// Exports, their members as in `Queue.add`, options, and types. Without any, the exports are listed.
+        /// Exports, their members as in `Queue.add` or `Runtime::block_on`, options, and types. Without any, the exports are listed.
         names: Vec<String>,
     },
     /// Set byheart up for the agents on this machine, through their own hooks.

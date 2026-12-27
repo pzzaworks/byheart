@@ -1,16 +1,16 @@
 //! Checks what was written by heart against what is installed.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::LazyLock;
 
 use ignore::{WalkBuilder, WalkState};
 use regex::Regex;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 
+use crate::cargo::{Dep, Lock, deps, manifest, plainly, registry};
 use crate::claim::{Class, Language, claims, language, package};
 use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, left_out, names, near, plain};
 use crate::origin::{Traced, declared, holds};
@@ -205,10 +205,13 @@ impl Installed {
             }
             Language::Rust => {
                 let lock = self.lock(file)?;
-                let asked: Vec<Asked> = above(&self.repo, file).filter_map(|dir| std::fs::read_to_string(dir.join("Cargo.toml")).ok()).flat_map(|text| asked(&text)).collect();
-                let renamed = asked.iter().find(|item| item.name.replace('-', "_") == name).and_then(|item| lock.find(&item.of));
+                let manifests: Vec<(PathBuf, Option<serde_json::Value>)> = above(&self.repo, file).filter(|dir| dir.join("Cargo.toml").is_file()).map(|dir| (dir.clone(), manifest(&dir))).collect();
+                let asked: Vec<Dep> = manifests.iter().filter_map(|(dir, own)| Some(deps(own.as_ref()?, dir, None))).flatten().collect();
+                let renamed = asked.iter().filter(|item| plainly(&item.name) == name).find_map(|item| lock.find(&item.of));
                 match renamed.or_else(|| lock.find(name)) {
                     Some((name, versions)) => versions.iter().rev().find_map(|version| registry(name, version)).map(Some),
+                    // A manifest that is being written may give it this name.
+                    None if manifests.iter().any(|(_, own)| own.is_none()) => None,
                     // A library whose name cannot be read here may be this one.
                     None if asked.iter().any(|item| lock.libraries().absent.contains(&item.of)) => None,
                     None => Some(None),
@@ -349,109 +352,6 @@ fn sources(dir: &Path) -> Vec<String> {
     if typed.is_empty() { files(&[".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts"]) } else { typed }
 }
 
-/// The crates of a Cargo.lock.
-struct Lock {
-    /// The locked versions of every crate, the newest last.
-    versions: HashMap<String, Vec<String>>,
-    libraries: OnceCell<Libraries>,
-}
-
-/// What code calls each locked crate, where it says so itself.
-#[derive(Default)]
-struct Libraries {
-    /// The crate behind each library name.
-    crates: HashMap<String, String>,
-    /// The crates that are not on this machine.
-    absent: HashSet<String>,
-}
-
-impl Lock {
-    fn read(dir: &Path) -> Self {
-        let text = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default();
-        let mut versions: HashMap<String, Vec<String>> = HashMap::new();
-        for (name, version) in text.split("[[package]]").filter_map(|block| Some((field(block, "name")?, field(block, "version")?))) {
-            versions.entry(name).or_default().push(version);
-        }
-        Self { versions, libraries: OnceCell::new() }
-    }
-
-    /// A crate by the name that code or a manifest gives it.
-    fn find(&self, name: &str) -> Option<(&String, &Vec<String>)> {
-        let by = |name: &str| self.versions.get_key_value(name);
-        by(&name.replace('_', "-")).or_else(|| by(name)).or_else(|| by(self.libraries().crates.get(name)?))
-    }
-
-    /// Reading a manifest for every crate waits until a name is not a crate's.
-    fn libraries(&self) -> &Libraries {
-        self.libraries.get_or_init(|| {
-            let mut out = Libraries::default();
-            for (name, versions) in &self.versions {
-                let Some(dir) = versions.iter().rev().find_map(|version| registry(name, version)) else {
-                    out.absent.insert(name.clone());
-                    continue;
-                };
-                let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
-                let library = manifest.split("\n[").find_map(|table| field(table.strip_prefix("lib]")?, "name"));
-                out.crates.extend(library.map(|library| (library, name.clone())));
-            }
-            out
-        })
-    }
-}
-
-/// The value of `key = "value"` in one table of a manifest or a lock file.
-fn field(table: &str, key: &str) -> Option<String> {
-    table.lines().find_map(|line| line.strip_prefix(key)?.trim().strip_prefix('=')).map(|value| unquoted(value).to_owned())
-}
-
-fn unquoted(text: &str) -> &str {
-    text.trim().trim_matches(['"', '\''])
-}
-
-/// A crate that a manifest asks for.
-#[derive(Debug, PartialEq, Eq)]
-struct Asked {
-    /// What code calls it.
-    name: String,
-    /// What it is called where it comes from.
-    of: String,
-}
-
-static PACKAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[{,\s.])package\s*=\s*["']([^"']+)["']"#).expect("a valid pattern"));
-
-/// The dependencies in a manifest: `name = "1"`, `name.workspace = true`,
-/// `name = { package = "crate" }` and a table `[dependencies.name]`.
-fn asked(manifest: &str) -> Vec<Asked> {
-    let mut out: Vec<Asked> = Vec::new();
-    // Whether this table lists dependencies, or is one.
-    let (mut list, mut one) = (false, false);
-    for line in manifest.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
-        if let Some(table) = line.strip_prefix('[').and_then(|line| Some(line.split_once(']')?.0)) {
-            let (before, last) = table.rsplit_once('.').unwrap_or(("", table));
-            (list, one) = (unquoted(last).ends_with("dependencies"), before.trim_end().ends_with("dependencies"));
-            if one {
-                out.push(Asked { name: unquoted(last).to_owned(), of: unquoted(last).to_owned() });
-            }
-            continue;
-        }
-        // The features of a dependency may take several lines.
-        let key = line.split(['=', '.']).next().unwrap_or_default();
-        if list && line.contains('=') && !key.contains([']', '}', ',']) && out.last().is_none_or(|last| last.name != unquoted(key)) {
-            out.push(Asked { name: unquoted(key).to_owned(), of: unquoted(key).to_owned() });
-        }
-        if let Some((last, hit)) = out.last_mut().filter(|_| list || one).zip(PACKAGE.captures(line)) {
-            last.of = hit[1].to_owned();
-        }
-    }
-    out
-}
-
-fn registry(name: &str, version: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("CARGO_HOME").map_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cargo"), PathBuf::from);
-    let indexes = std::fs::read_dir(home.join("registry/src")).ok()?;
-    indexes.filter_map(Result::ok).map(|entry| entry.path().join(format!("{name}-{version}"))).find(|dir| dir.is_dir())
-}
-
 /// Every name the repository's own code declares.
 pub fn declared_in(repo: &Path) -> HashSet<String> {
     // A new project may not ignore its packages yet, and those are not its own code.
@@ -530,9 +430,9 @@ mod tests {
     #[test]
     fn a_manifest_may_call_a_crate_as_it_likes() {
         let manifest = "[package]\nname = 'app'\npackage = 'no'\n\n[dependencies]\nplain = \"1\"\n# gone = { package = \"x\" }\none = { version = '1', package = 'first' } # why\ntwo.version = \"1\"\ntwo.package = \"second\"\nthree = { features = [\n  \"a\",\n], package = \"third\" }\n\"four\" = { workspace = true }\n\n[target.'cfg(unix)'.dev-dependencies.five]\nversion = \"1\"\npackage = \"fifth\"\n\n[features]\nsix = []\n\n[[bin]]\nname = \"seven\"\n\n[workspace.dependencies]\neight-a = { package=\"eighth\" }\n";
-        let found: Vec<(String, String)> = asked(manifest).into_iter().map(|item| (item.name, item.of)).collect();
+        let found: BTreeSet<(String, String)> = deps(&toml::from_str(manifest).unwrap(), Path::new(""), None).into_iter().map(|item| (item.name, item.of)).collect();
         let wanted = [("plain", "plain"), ("one", "first"), ("two", "second"), ("three", "third"), ("four", "four"), ("five", "fifth"), ("eight-a", "eighth")];
-        assert_eq!(found, wanted.map(|(name, of)| (name.to_owned(), of.to_owned())));
+        assert_eq!(found, wanted.map(|(name, of)| (name.to_owned(), of.to_owned())).into());
     }
 
     #[test]

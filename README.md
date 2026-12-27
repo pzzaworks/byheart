@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
+Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package or Rust crate in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
 
 ```text
 $ byheart look bullmq Worker.close RateLimiterOptions
@@ -33,7 +33,7 @@ export interface RateLimiterOptions {
 }
 ```
 
-Real output, shortened: the code of `close` follows. An agent asks for thirty names at once and gets the import path, the signature, every option with what it does, what is deprecated, the types behind them, short code and the guides that came with the package. All of it is from the version on your disk, so it works for your internal packages and for one released this morning.
+Real output, shortened: the code of `close` follows. An agent asks for thirty names at once and gets the import path, the signature, every option with what it does, what is deprecated, the types behind them, short code and the guides that came with the package. All of it is from the version on your disk, so it works for your internal packages and for one released this morning. Rust crates get the same answer: see [Rust crates](#rust-crates).
 
 What it wrote anyway from memory is checked:
 
@@ -95,6 +95,7 @@ The transcript knows the difference: it holds everything the agent read before i
 ## Features
 
 - **One answer for a package.** `byheart look <package> <names>` follows re-exports, inherited options and generics, and prints what the names need to be used. A wrong name gets the closest real ones.
+- **Reads Rust crates, too.** `byheart look <crate> <names>` gives the path for `use`, the methods, how a value is made, and the features a name needs. See [Rust crates](#rust-crates).
 - **Says where an option goes.** `RateLimiterOptions` alone does not tell you that it is the `limiter` of a worker. The answer does, down to the call that takes it.
 - **Agents use it by themselves.** After `byheart init`, each session and subagent hears which versions are installed and how to ask.
 - **Fits in one reading.** An agent is shown about 30,000 characters of a result. The answer stays below that and says what it left out. Options keep their explanations longest.
@@ -150,6 +151,7 @@ Ask for a package yourself, too:
 ```bash
 byheart look zod                  # everything it exports, by import path
 byheart look zod ZodError z.email # these names, with all that they need
+byheart look clap Parser Arg      # a Rust crate, in the version of Cargo.lock
 ```
 
 Or look back, in the project your agent just worked in:
@@ -173,7 +175,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package |
+| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. If a package and a crate share a name, `npm:name` or `crate:name` picks one |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it. See [exit codes](#exit-codes) |
@@ -183,6 +185,37 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
 `--repo <path>` looks at another repository than the current folder. `blame` then finds a relative path there too, also when the current folder has a file of the same name.
+
+### Rust crates
+
+```text
+$ byheart look similar TextDiff::from_graphemes ChangeTag
+similar 3.3.0  (features on: std, text; guides: similar-3.3.0/README.md)
+
+## TextDiff::from_graphemes  use similar::TextDiff
+similar-3.3.0/src/text/mod.rs:1112
+// NOT USABLE YET: needs feature `unicode`, which is off here. Turn it on with: cargo add similar --features unicode
+fn from_graphemes<Old, New, T>(old: Old, new: New) -> TextDiff<'old, 'new, T> where ...;
+
+## ChangeTag  use similar::ChangeTag
+similar-3.3.0/src/types.rs:148
+// The tag of a change
+pub enum ChangeTag {
+  Equal, // The change indicates equality (not a change)
+  Delete, // The change indicates deleted text
+  Insert, // The change indicates inserted text
+}
+
+```
+
+Real output, shortened. The answer is read from the source on your disk. Nothing is built, and nothing is fetched.
+
+- **The locked version.** `Cargo.lock` says which one, and the nearest `Cargo.toml` says which when several are locked. Crates from the registry, from Git, from a path and from the workspace are found, also under the name you gave them.
+- **The path to import.** It follows `pub use` through modules and other crates, so `Parser` comes from `clap`, not from `clap_builder`.
+- **Features.** If a name needs a feature, the answer says so, and whether your project turns it on. If not, it gives the `cargo add` line.
+- **How to make one.** Constructors, builders, `Default`, the functions that return it, and the traits it has.
+
+Functions that stand in the call of a macro are read, too. Build scripts and procedural macros are not run. If one of these may have written a name, the answer says which, and not that the name does not exist. The same goes for a method that comes with a trait of the standard library, such as `map` on an iterator. A crate that is locked but not downloaded cannot be read; `cargo fetch` gets it.
 
 ### Exit codes
 
@@ -239,7 +272,7 @@ With [Unsaid](https://github.com/pzzaworks/unsaid), the comment also lists what 
 
 `byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. Your other hooks stay as they are, and running it again changes nothing.
 
-From then on, a session in a project with npm packages starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
+From then on, a session in a project with npm packages or a `Cargo.toml` starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
 
 An agent that imports a name from the wrong path reads this right after the edit:
 
@@ -307,7 +340,7 @@ The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote
 
 Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-`look` reads npm packages with type declarations. Of a package without them it only says where a name stands in the code. Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations. Of a package without them it only says where a name stands in the code. It also reads the source of Rust crates; other languages are not covered. Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

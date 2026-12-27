@@ -1,6 +1,8 @@
 //! `byheart look`: what an installed package declares, in one answer.
 
 mod common;
+#[path = "look/crates.rs"]
+mod crates;
 
 use std::path::{Path, PathBuf};
 

@@ -68,7 +68,7 @@ fn stops(text: &str) -> impl Iterator<Item = usize> {
 }
 
 /// As many whole sentences as fit, and at least the first.
-fn sentences(text: &str, most: usize) -> Option<String> {
+pub fn sentences(text: &str, most: usize) -> Option<String> {
     let text = text.trim_end_matches(['.', ':']);
     if text.chars().count() <= most {
         return (!text.is_empty()).then(|| text.to_owned());
