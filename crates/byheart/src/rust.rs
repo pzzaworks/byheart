@@ -9,23 +9,28 @@ pub mod members;
 mod names;
 pub mod paths;
 mod print;
+mod tasks;
 mod tree;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
+use anyhow::Context;
 use regex::Regex;
 use syn::spanned::Spanned;
 use syn::{ImplItem, Item, TraitItem, Visibility};
 
 use crate::answer::{BODY, Block, Declared, LINES, Line, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional, said, wide};
-use crate::cargo::{Answer, Choice, Switch, plainly, projects};
+use crate::cargo::{Answer, Choice, Project, Switch, plainly, projects};
 use crate::changed::{Said, Told, Version};
 use crate::claim::Language;
+use crate::fetch::{self, Fetched, retold};
 use crate::guides::{self, Document};
+use crate::parts;
+use crate::search;
 use crate::show::{Measure, SENTENCE};
 use crate::usage::Usage;
 use facts::{Place, declared, named};
@@ -65,6 +70,10 @@ pub struct Reader {
     worded: RefCell<HashSet<usize>>,
     /// The folder that its files are told from.
     base: PathBuf,
+    /// What it declares, for a search by what that does.
+    shelf: OnceCell<tasks::Shelf>,
+    /// It is not installed, and this is only a copy to be read.
+    copy: Option<Fetched>,
 }
 
 /// A declaration, and what else is to be said about it.
@@ -120,6 +129,22 @@ pub fn both(folder: &Path, asked: &str, version: &str) -> anyhow::Result<Option<
     };
     let Some(new) = open(false)? else { return Ok(None) };
     Ok(Some((new, open(true)?)))
+}
+
+/// The version of a crate that the project has, and whether its code is here.
+pub fn version(folder: &Path, name: &str) -> Option<(String, bool)> {
+    projects(folder, 3).find_map(|project| match project.find(name) {
+        Answer::Here(choice) => Some((choice.package.version.clone(), true)),
+        Answer::Away(which) => Some((which.split_once(' ')?.1.to_owned(), false)),
+        Answer::No => None,
+    })
+}
+
+/// A copy of a crate that is not installed.
+pub fn fetched(dir: &Path, asked: &str, copy: Fetched) -> anyhow::Result<Reader> {
+    let (project, choice) = Project::alone(dir).with_context(|| format!("{} has no Cargo.toml that can be read", dir.display()))?;
+    let inside = asked.split("::").filter(|part| !part.is_empty()).skip(1).map(str::to_owned).collect();
+    Ok(Reader { copy: Some(copy), ..Reader::open(World::new(project, choice), inside)? })
 }
 
 /// Whether a crate is here, and then whether the project asks for it itself.
@@ -200,7 +225,7 @@ impl Reader {
         let called = world.choice.called.clone();
         let routes = world.routes(root, &called, false);
         let base = if package.dir.starts_with(&world.project.root) { world.project.root.clone() } else { package.dir.parent().unwrap_or(&package.dir).to_path_buf() };
-        let mut out = Self { world, root, called, inside, routes: Vec::new(), ways: HashMap::new(), worded: RefCell::default(), base };
+        let mut out = Self { world, root, called, inside, routes: Vec::new(), ways: HashMap::new(), worded: RefCell::default(), base, shelf: OnceCell::new(), copy: None };
         out.take(routes);
         Ok(out)
     }
@@ -216,14 +241,15 @@ impl Reader {
         self.routes = routes;
     }
 
+    /// What to say of other versions that other parts of the repository have.
+    pub fn parts(&self, folder: &Path, asked: &str) -> String {
+        let choice = &self.world.choice;
+        if choice.own { String::new() } else { parts::note(folder, Language::Rust, &choice.package.name, &choice.package.version, asked) }
+    }
+
     /// The command. What it finds goes to standard output.
     pub fn look(mut self, wanted: &[String], note: &str) -> ExitCode {
-        let mut names: Vec<String> = Vec::new();
-        for name in wanted.iter().flat_map(|name| name.split(',')).map(|name| self.plain(name)).filter(|name| !name.is_empty()) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+        let mut names = search::asked(wanted, |name| self.plain(name));
         let asked = unwritten(&self.inside);
         let mut module = None;
         if !self.inside.is_empty() {
@@ -233,12 +259,12 @@ impl Reader {
             if module.is_none() && names.is_empty() {
                 names.push(asked.clone());
             } else if !names.is_empty() {
-                names.iter_mut().for_each(|name| *name = format!("{asked}::{name}"));
+                names.iter_mut().filter(|name| !search::worded(name)).for_each(|name| *name = format!("{asked}::{name}"));
             }
         }
         let head = self.head() + note;
         let (text, found) = if names.is_empty() { (self.overview(&head, module), true) } else { self.answer(&head, &names) };
-        print!("{text}");
+        print!("{}", retold(text, self.copy.as_ref(), &self.called));
         // Nothing comes after this, and to take a large tree apart takes time.
         std::mem::forget(self);
         if found { ExitCode::SUCCESS } else { ExitCode::FAILURE }
@@ -275,6 +301,7 @@ impl Reader {
             about.push(format!("guides: {}", guides.join(", ")));
         }
         let mut out = format!("{} {}{}\n", package.name, package.version, if about.is_empty() { String::new() } else { format!("  ({})", about.join("; ")) });
+        out.extend(self.copy.as_ref().map(|copy| copy.note.as_str()));
         out.push_str(&format!("Files are seen from {}\n", self.base.display()));
         if plainly(&package.name) != choice.called {
             out.push_str(&format!("In code it is called `{}`\n", choice.called));
@@ -303,13 +330,16 @@ impl Reader {
 
     /// Where the project uses this crate.
     pub fn usage(&self) -> Usage {
-        Usage::of(&self.world.project.root, Language::Rust, &self.called)
+        Usage::of(self.copy.as_ref().map_or(&self.world.project.root, |copy| &copy.folder), Language::Rust, &self.called)
     }
 
     /// Says so when the code that one stands in cannot use the crate yet.
     fn status(&self, choice: &Choice) -> Option<String> {
         let (project, package) = (&self.world.project, &choice.package);
         let add = if choice.own { format!("cargo add {} --path {}", package.name, package.dir.strip_prefix(&project.root).unwrap_or(&package.dir).display()) } else { format!("cargo add {}@{}", package.name, package.version) };
+        if self.copy.is_some() {
+            return Some(format!("To use it: {add}\nWhat is told below as on or off is so once that was done"));
+        }
         let stands = project.stands();
         match (project.asker(choice), stands) {
             (Some(by), Some(here)) if by.id() != here.id() => Some(format!("Cargo.toml of {} does not ask for it, that of {} does. To use it here: {add}", here.name, by.name)),
@@ -1172,7 +1202,11 @@ impl Reader {
             let calls: Vec<String> = calls.into_iter().collect();
             return Hit { head: format!("## {want}: not seen in {name}, but it may be there: it stands in a call of {}, which is not read in full here. Search for it in the source before you decide{near}", listing(&calls)), shown: Vec::new(), missing: true };
         }
-        Hit { head: format!("## {want}: not in {name}{near}{made}"), shown: Vec::new(), missing: true }
+        let head = match self.copy.as_ref().and_then(|_| fetch::elsewhere(&self.world.lost(self.root), "crate")) {
+            Some(lost) => format!("## {want}: not seen in {name}{near}{made}{lost}"),
+            None => format!("## {want}: not in {name}{near}{made}"),
+        };
+        Hit { head, shown: Vec::new(), missing: true }
     }
 
     /// Everything about the asked names, and whether there was any of it.
@@ -1186,7 +1220,16 @@ impl Reader {
         // What a derive reads is explained under a title of its own.
         let mut titles: Vec<String> = Vec::new();
         for want in names {
-            let hit = self.find(want);
+            if search::worded(want) {
+                let (head, found) = self.task(want);
+                any |= found;
+                pieces.push(Piece { name: want.clone(), head, parts: Vec::new(), asked: true, rank: 0, measure: Measure { docs: SENTENCE, lines: LINES[0], wide: 1200 }, named: false });
+                continue;
+            }
+            let mut hit = self.find(want);
+            if let Some(line) = Some(&hit).filter(|hit| hit.missing).and_then(|hit| self.alike(want, &hit.head)) {
+                hit.head.push_str(&format!("\n{line}"));
+            }
             any |= !hit.missing;
             let mut parts = Vec::new();
             for shown in hit.shown {
@@ -1229,8 +1272,9 @@ impl Reader {
             pieces.push(Piece { name: shown.block.name.clone(), head, parts: vec![Part { before: shown.before, found: shown.block }], asked: false, rank, measure: Measure { docs: SENTENCE, lines: USED_LINES, wide: 400 }, named: false });
         }
         let documents = self.documents(&files);
-        let guides = guides::sections(&documents, &[names, titles.as_slice()].concat(), |path| self.shown(path));
-        (fit(head, &self.called, pieces, &guides, &[("how this project uses it", self.usage().shown(names)), ("examples from its docs", samples), ("how it is written", bodies)], ENOUGH), any)
+        let names: Vec<String> = names.iter().filter(|name| !search::worded(name)).cloned().collect();
+        let guides = guides::sections(&documents, &[names.as_slice(), titles.as_slice()].concat(), |path| self.shown(path));
+        (fit(head, &self.called, pieces, &guides, &[("how this project uses it", self.usage().shown(&names)), ("examples from its docs", samples), ("how it is written", bodies)], match &self.copy { _ if names.is_empty() => "", Some(_) => fetch::ENOUGH, None => ENOUGH }), any)
     }
 
     /// The types behind the asked ones, each once and those that matter first,
@@ -1290,7 +1334,7 @@ impl Reader {
         }
         let mut samples: Vec<PathBuf> = ignore::WalkBuilder::new(self.world.choice.package.dir.join("examples")).standard_filters(false).max_depth(Some(3)).build().filter_map(Result::ok).map(|entry| entry.into_path()).filter(|path| path.extension().is_some_and(|end| end == "rs")).collect();
         samples.sort();
-        out.extend(samples.into_iter().filter_map(|path| Some(Document { text: std::fs::read_to_string(&path).ok()?, path, prose: false })));
+        out.extend(samples.into_iter().filter_map(|path| Some(Document { text: crate::fence::text(&path).ok()?, path, prose: false })));
         out
     }
 

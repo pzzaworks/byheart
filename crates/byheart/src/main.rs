@@ -9,6 +9,8 @@ mod comments;
 mod dated;
 mod declare;
 mod exports;
+mod fence;
+mod fetch;
 mod gate;
 mod guides;
 mod library;
@@ -19,9 +21,11 @@ mod older;
 mod origin;
 mod own;
 mod paths;
+mod parts;
 mod python;
 mod report;
 mod rust;
+mod search;
 mod show;
 mod typed;
 mod usage;
@@ -63,7 +67,7 @@ struct Which {
     /// Every session that wrote to this repository.
     #[arg(long, conflicts_with = "session")]
     all: bool,
-    /// Open the addresses written by heart, too. Nothing else here uses the network.
+    /// Open the addresses written by heart, too. Only this and `look --fetch` use the network.
     #[arg(long)]
     links: bool,
 }
@@ -100,12 +104,15 @@ enum Command {
         which: Which,
     },
     /// Show what an installed npm package, a crate or a Python package of the project declares, in one answer.
-    #[command(after_help = "Exit code: 0 when a name was found or none was asked, 1 when none was found, 2 when the package cannot be read.")]
+    #[command(after_help = "Exit code: 0 when a name or something that fits was found or none was asked, 1 when none was found, 2 when the package cannot be read.")]
     Look {
         /// A package or a crate, or an import path such as `msw/node`, `tokio::sync` or `rich.console`. `npm:name`, `crate:name` and `py:name` say which one is meant.
         package: String,
-        /// Exports, their members as in `Queue.add` or `Runtime::block_on`, options, and types. Without any, the exports are listed.
+        /// Exports, their members as in `Queue.add` or `Runtime::block_on`, options, and types, or in quotes what you want to do, as in "retry a job". Without any, the exports are listed.
         names: Vec<String>,
+        /// Read a package that is not installed: `name` or `name@version` is downloaded from npm, crates.io or PyPI into byheart's own cache. Nothing is installed, and nothing of it is run.
+        #[arg(long)]
+        fetch: bool,
     },
     /// Show what an upgrade of a package changes for the names that this project uses.
     #[command(after_help = "The older version is read from what npm, pnpm, bun, yarn, Cargo, uv or pip still have on this machine. Exit code: 0 when all is declared as before, 1 when something changed, 2 when the versions cannot be compared.")]
@@ -210,7 +217,8 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             return Ok(check(&repo, which.session.as_deref(), &which.reports(&repo)));
         }
         Command::Blame { file } => blame(&repo, &file)?,
-        Command::Look { package, names } => return look::look(&repo, &package, &names),
+        Command::Look { package, names, fetch: true } => return fetch::look(&repo, &package, &names),
+        Command::Look { package, names, fetch: false } => return look::look(&repo, &package, &names),
         Command::Changed { package, from } => return look::changed(&repo, &package, from.as_deref()),
         Command::Gate => gate::gate(given.then_some(repo.as_path()), &payload)?,
         Command::Hook { .. } | Command::Init { .. } | Command::Nudge { .. } => unreachable!("handled above"),

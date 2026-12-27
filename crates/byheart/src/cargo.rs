@@ -10,6 +10,7 @@ use ignore::WalkBuilder;
 use semver::{Version, VersionReq};
 use serde_json::Value;
 
+use crate::parts::Part;
 use crate::rust::gates::Cfg;
 
 /// The crates of a Cargo.lock.
@@ -41,7 +42,7 @@ pub struct Libraries {
 
 impl Lock {
     pub fn read(dir: &Path) -> Self {
-        Self::parse(&std::fs::read_to_string(dir.join("Cargo.lock")).unwrap_or_default())
+        Self::parse(&crate::fence::text(dir.join("Cargo.lock")).unwrap_or_default())
     }
 
     pub fn parse(text: &str) -> Self {
@@ -70,7 +71,7 @@ impl Lock {
                     out.absent.insert(name.clone());
                     continue;
                 };
-                let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+                let manifest = crate::fence::text(dir.join("Cargo.toml")).unwrap_or_default();
                 let library = manifest.split("\n[").find_map(|table| field(table.strip_prefix("lib]")?, "name"));
                 out.crates.extend(library.map(|library| (library, name.clone())));
             }
@@ -132,7 +133,7 @@ fn within(dir: &Path, depth: usize) -> impl Iterator<Item = PathBuf> + use<> {
 }
 
 pub fn manifest(dir: &Path) -> Option<Value> {
-    toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).ok()?).ok()
+    toml::from_str(&crate::fence::text(dir.join("Cargo.toml")).ok()?).ok()
 }
 
 /// `-` and `_` are the same in the name of a crate.
@@ -209,6 +210,11 @@ pub struct Package {
 }
 
 impl Package {
+    /// Whether it depends on a crate that its code calls so.
+    pub fn asks(&self, name: &str) -> bool {
+        self.deps.iter().any(|dep| plainly(&dep.name) == plainly(name))
+    }
+
     pub fn id(&self) -> Id {
         (self.name.clone(), self.version.clone())
     }
@@ -223,7 +229,7 @@ impl Package {
     pub fn may_write(&self, name: &str) -> bool {
         const READS: [&str; 7] = ["read_to_string", "read_dir", "fs::read", "File::open", "OpenOptions", "include_str", "include_bytes"];
         let script = self.dir.join(self.manifest["package"]["build"].as_str().unwrap_or("build.rs"));
-        self.deps.iter().any(|dep| dep.table == "build-dependencies") || std::fs::read_to_string(script).map_or(true, |text| text.contains(name) || READS.iter().any(|word| text.contains(word)))
+        self.deps.iter().any(|dep| dep.table == "build-dependencies") || crate::fence::text(script).map_or(true, |text| text.contains(name) || READS.iter().any(|word| text.contains(word)))
     }
 
     /// The file that its library begins with.
@@ -308,6 +314,26 @@ pub fn projects(folder: &Path, depth: usize) -> impl Iterator<Item = Project> + 
     above.into_iter().chain(below.flatten()).filter_map(|dir| Project::open(&dir))
 }
 
+/// The version of a crate that each crate in these folders was locked to, where
+/// it asks for it itself.
+pub fn parts(dirs: &[PathBuf], name: &str) -> Vec<Part> {
+    let name = plainly(name);
+    let mut out: Vec<Part> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    // Most manifests do not even mention it, and need not be understood.
+    for dir in dirs.iter().filter(|dir| crate::fence::text(dir.join("Cargo.toml")).is_ok_and(|text| plainly(&text).contains(&name))) {
+        let Some(project) = (if dir.canonicalize().is_ok_and(|dir| seen.contains(&dir)) { None } else { Project::open(dir) }) else { continue };
+        for member in project.members.iter().filter(|member| dirs.contains(&member.dir)) {
+            if seen.insert(member.dir.clone())
+                && let Some((version, true)) = member.deps.iter().find(|dep| plainly(&dep.of) == name && dep.path.is_none()).and_then(|dep| project.version(member, dep))
+            {
+                out.push((member.dir.clone(), version));
+            }
+        }
+    }
+    out
+}
+
 /// The folders that a member pattern such as `crates/*` stands for.
 fn matching(root: &Path, pattern: &str) -> Vec<PathBuf> {
     let mut out = vec![root.to_path_buf()];
@@ -361,6 +387,14 @@ impl Project {
             project.members.push(package);
         }
         Some(project)
+    }
+
+    /// A crate that nothing around it asks for, as `cargo add` would bring it.
+    pub fn alone(dir: &Path) -> Option<(Self, Choice)> {
+        let project = Self::open(dir)?;
+        let package = project.stands()?;
+        let choice = Choice { called: package.library(), package, by: None, own: false, others: Vec::new(), guessed: false };
+        Some((project, choice))
     }
 
     /// Reads the crate in a folder. What was published has no workspace left.

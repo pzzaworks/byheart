@@ -128,6 +128,8 @@ pub struct World {
     told: HashMap<(String, String), BTreeSet<String>>,
     crates: RefCell<Vec<Known>>,
     known: RefCell<HashMap<(String, String), Option<usize>>>,
+    /// The crates that one finds under a name, which its code asks for often.
+    beside: RefCell<HashMap<(usize, String), Option<usize>>>,
     files: RefCell<HashMap<String, PathBuf>>,
     texts: RefCell<HashMap<PathBuf, Rc<str>>>,
     /// Which gates are open, by the crate and the gate, which stays here so that
@@ -139,7 +141,7 @@ pub struct World {
 impl World {
     pub fn new(project: Project, choice: Choice) -> Self {
         let told = project.told(&choice, None);
-        Self { project, choice, told, crates: RefCell::default(), known: RefCell::default(), files: RefCell::default(), texts: RefCell::default(), open: RefCell::default(), names: Default::default() }
+        Self { project, choice, told, crates: RefCell::default(), known: RefCell::default(), beside: RefCell::default(), files: RefCell::default(), texts: RefCell::default(), open: RefCell::default(), names: Default::default() }
     }
 
     /// Gives a crate its place. It is read when something in it is asked for.
@@ -167,8 +169,13 @@ impl World {
 
     /// The crate that code in another one finds under a name.
     pub fn outside(&self, from: usize, name: &str) -> Option<usize> {
-        let package = self.project.named(&self.package(from), name)?;
-        self.open(&package)
+        let key = (from, name.to_owned());
+        if let Some(known) = self.beside.borrow().get(&key) {
+            return *known;
+        }
+        let found = self.project.named(&self.package(from), name).and_then(|package| self.open(&package));
+        self.beside.borrow_mut().insert(key, found);
+        found
     }
 
     pub fn switch(&self, package: &Package, feature: &str) -> Switch {
@@ -204,7 +211,7 @@ impl World {
         if let Some(text) = self.texts.borrow().get(path) {
             return Some(text.clone());
         }
-        let text: Rc<str> = std::fs::read_to_string(path).ok()?.into();
+        let text: Rc<str> = crate::fence::text(path).ok()?.into();
         self.texts.borrow_mut().insert(path.to_path_buf(), text.clone());
         Some(text)
     }

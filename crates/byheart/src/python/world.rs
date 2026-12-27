@@ -746,7 +746,7 @@ impl World {
             let mut seen: HashSet<PathBuf> = HashSet::new();
             for top in &self.tops {
                 let Some(unit) = self.unit(top) else { continue };
-                let mut add = |path: PathBuf, name: String| if seen.insert(path.clone()) && let Ok(text) = std::fs::read(&path) {
+                let mut add = |path: PathBuf, name: String| if seen.insert(path.clone()) && let Ok(text) = crate::fence::bytes(&path) {
                     out.push(Source { unit: name, path, text: String::from_utf8_lossy(&text).into_owned() });
                 };
                 unit.sides.iter().for_each(|side| add(side.file.clone(), top.clone()));
@@ -896,7 +896,7 @@ fn modules(dir: &Path) -> bool {
 
 /// Whether a compiled file has a name in it. All that it hands out does.
 fn spelled(path: &Path, name: &str) -> bool {
-    let Ok(bytes) = std::fs::read(path) else { return true };
+    let Ok(bytes) = crate::fence::bytes(path) else { return true };
     regex::bytes::Regex::new(&format!(r"(?-u:{})", regex::escape(name))).is_ok_and(|word| word.is_match(&bytes))
 }
 

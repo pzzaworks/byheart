@@ -12,14 +12,14 @@ use super::has;
 const SITE: &str = ".venv/lib/python3.13/site-packages";
 
 /// A project with an environment, into which nothing was installed for real.
-struct Den {
+pub struct Den {
     home: TempDir,
     repo: TempDir,
 }
 
 impl Den {
     /// `asked` are the dependencies of the project: `"tiny>=2", "other"`.
-    fn new(asked: &str) -> Self {
+    pub fn new(asked: &str) -> Self {
         let den = Self { home: tempfile::tempdir().unwrap(), repo: tempfile::tempdir().unwrap() };
         den.file("pyproject.toml", &format!("[project]\nname = \"den\"\nversion = \"0.1.0\"\ndependencies = [{asked}]\n"));
         den.file(".venv/pyvenv.cfg", "home = /usr/bin\nversion = 3.13.1\n");
@@ -27,12 +27,12 @@ impl Den {
         den
     }
 
-    fn file(&self, path: &str, text: &str) -> PathBuf {
+    pub fn file(&self, path: &str, text: &str) -> PathBuf {
         write(self.repo.path(), path, text)
     }
 
     /// Installs a package: `about` is what follows its name and version.
-    fn has(&self, name: &str, version: &str, about: &str, files: &[(&str, &str)]) -> &Self {
+    pub fn has(&self, name: &str, version: &str, about: &str, files: &[(&str, &str)]) -> &Self {
         self.has_in(SITE, name, version, about, files)
     }
 
@@ -47,12 +47,12 @@ impl Den {
         self
     }
 
-    fn look_in(&self, folder: &str, args: &[&str]) -> (i32, String, String) {
+    pub fn look_in(&self, folder: &str, args: &[&str]) -> (i32, String, String) {
         let out = byheart(self.home.path(), &self.repo.path().join(folder), &[&["look"], args].concat(), "");
         (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     }
 
-    fn look(&self, args: &[&str]) -> String {
+    pub fn look(&self, args: &[&str]) -> String {
         let (code, out, error) = self.look_in("", args);
         assert_eq!(code, 0, "{out}\n{error}");
         out
@@ -81,7 +81,7 @@ fn hasnt(text: &str, parts: &[&str]) {
 }
 
 /// A client with what one meets in many packages.
-fn tiny() -> Den {
+pub fn tiny() -> Den {
     let den = Den::new("\"tiny>=2\"");
     den.has("tiny", "2.1.0", "Summary: A tiny client.\nProvides-Extra: fast\nRequires-Dist: speedups>=1; extra == \"fast\"\n\n# Tiny\n\n## Timeouts\n\nUse `Timeout` with `Client` to give up early.\n", &[
         ("tiny/__init__.py", "\"\"\"A tiny client.\"\"\"\nfrom ._client import Client, AsyncClient\nfrom ._config import *\nfrom ._api import get\nfrom ._errors import TinyError\n\n__version__ = \"2.1.0\"\n__all__ = [\"Client\", \"AsyncClient\", \"Timeout\", \"Retry\", \"get\", \"TinyError\"]\n"),

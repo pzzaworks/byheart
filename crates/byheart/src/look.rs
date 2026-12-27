@@ -1,11 +1,15 @@
 //! `byheart look`: what an installed package declares under some names, in one
 //! answer, so that nobody has to search through its files.
 
+mod source;
+mod tasks;
+mod untyped;
+
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, anyhow, bail};
 use ignore::WalkBuilder;
 use serde_json::Value;
 
@@ -14,13 +18,16 @@ use crate::changed::{self, Said, Told, Version};
 use crate::claim::{Language, package};
 use crate::declare::{Code, Kind, Sort};
 use crate::exports::{Entry, entry, for_one_runtime, left_out, manifest, near, plain, target};
+use crate::fetch::{self, Fetched, retold};
 use crate::guides;
 use crate::library::{Found, Library, Role, Space, declares, distinct};
 use crate::older;
 use crate::origin::holds;
 use crate::own::above;
+use crate::parts;
 use crate::python;
 use crate::rust;
+use crate::search;
 use crate::show::{Measure, SENTENCE, about, beside, body, defines, lines};
 use crate::usage::Usage;
 
@@ -51,6 +58,10 @@ struct Installed {
     all: Option<Vec<(PathBuf, String)>>,
     /// The code beside the declarations, as far as it was read.
     scripts: BTreeMap<PathBuf, String>,
+    /// What it declares, for a search by what that does.
+    shelf: Option<tasks::Shelf>,
+    /// It is not installed, and this is only a copy to be read.
+    copy: Option<Fetched>,
 }
 
 /// The folders whose `node_modules` code in this folder can use, nearest
@@ -60,7 +71,7 @@ fn homes(folder: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = outside.ancestors().filter(|dir| dir.join("node_modules").is_dir()).map(Path::to_path_buf).collect();
     // At the root of a workspace, a package may be installed in one part of it.
     let hidden = |name: &std::ffi::OsStr| name == "node_modules" || name.to_string_lossy().starts_with('.');
-    let parts = WalkBuilder::new(outside).standard_filters(false).max_depth(Some(3)).filter_entry(move |entry| entry.depth() == 0 || !hidden(entry.file_name())).build();
+    let parts = WalkBuilder::new(outside).standard_filters(false).max_depth(Some(3)).sort_by_file_name(|a, b| a.cmp(b)).filter_entry(move |entry| entry.depth() == 0 || !hidden(entry.file_name())).build();
     out.extend(parts.filter_map(Result::ok).map(|entry| entry.into_path()).filter(|dir| dir != outside && dir.join("node_modules").is_dir()));
     out
 }
@@ -82,7 +93,10 @@ pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<Exi
     if npm.is_none() && crates.is_none() {
         let ours = name.zip(top.as_ref()).map(|(name, top)| [top.clone()].into_iter().chain(above(folder, "package.json")).any(|dir| lists(&dir, Some(name))));
         match python::choose(folder, path, ours, || if py.is_none() { rust::asks(folder, path) } else { None })? {
-            python::Turn::Ours(reader, note) => return Ok(reader.look(wanted, &note)),
+            python::Turn::Ours(reader, note) => {
+                let note = note + &reader.parts(folder, asked);
+                return Ok(reader.look(wanted, &note));
+            }
             python::Turn::Theirs(also) => note = also,
         }
     }
@@ -91,15 +105,18 @@ pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<Exi
         // meant. The other may only have come along.
         let ours = [top.clone()].into_iter().chain(above(folder, "package.json")).any(|dir| lists(&dir, Some(name)));
         match (ours, if npm.is_none() { rust::asks(folder, path) } else { None }) {
-            (_, None) => return look_at(folder, top, name, path, wanted, &note),
-            (true, Some(false)) => return look_at(folder, top, name, path, wanted, &(note + &format!("There is a crate of this name here, too: byheart look crate:{path}\n"))),
+            (_, None) => return look_at(folder, top, name, asked, wanted, &note),
+            (true, Some(false)) => return look_at(folder, top, name, asked, wanted, &(note + &format!("There is a crate of this name here, too: byheart look crate:{path}\n"))),
             (false, Some(true)) => note.push_str(&format!("There is an npm package of this name here, too: byheart look npm:{path}\n")),
             _ => bail!("{path} is an npm package and a crate here. Ask for one of them: byheart look npm:{path}, or byheart look crate:{path}"),
         }
     }
     match if npm.is_some() || py.is_some() { rust::Found::No(BTreeSet::new()) } else { rust::open(folder, path)? } {
-        rust::Found::Here(reader) => Ok(reader.look(wanted, &note)),
-        rust::Found::Away(which) => bail!("{which} is locked but not downloaded, so there is nothing to read. `cargo fetch` gets it"),
+        rust::Found::Here(reader) => {
+            note.push_str(&reader.parts(folder, asked));
+            Ok(reader.look(wanted, &note))
+        }
+        rust::Found::Away(which) => bail!("{which} is locked but not downloaded, so there is nothing to read. `cargo fetch` gets it{}", fetch::hint(folder, &format!("crate:{path}"))),
         rust::Found::No(mut known) => {
             if npm.is_none() && crates.is_none() {
                 if (py.is_some() || python::fits(folder))
@@ -107,11 +124,11 @@ pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<Exi
                 {
                     return Ok(reader.look(wanted, &note));
                 }
-                known.extend(python::names(folder, path)?);
+                known.extend(python::names(folder, path).map_err(|why| anyhow!("{why}{}", fetch::hint(folder, &format!("py:{path}"))))?);
             }
-            let Some(name) = name else { bail!("`{path}` is not the name of an installed package") };
+            let Some(name) = name else { bail!("`{path}` is not the name of an installed package{}", fetch::hint(folder, asked)) };
             let close = near(&known, name);
-            bail!("{name} is not installed in {}{}", folder.display(), if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) })
+            bail!("{name} is not installed in {}{}{}", folder.display(), if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) }, fetch::hint(folder, asked.trim_end_matches('/')))
         }
     }
 }
@@ -167,39 +184,28 @@ pub fn changed(folder: &Path, asked: &str, from: Option<&str>) -> anyhow::Result
     Ok(if any { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
-/// What an npm package has. It goes to standard output.
-fn look_at(folder: &Path, top: &Path, name: &str, path: &str, wanted: &[String], note: &str) -> anyhow::Result<ExitCode> {
+/// The version of an npm package that code in this folder gets.
+pub fn version(folder: &Path, name: &str) -> Option<String> {
+    let top = homes(folder).into_iter().map(|home| home.join("node_modules").join(name)).find(|dir| dir.is_dir())?;
+    manifest(&top)["version"].as_str().map(str::to_owned)
+}
+
+/// What a copy of an npm package has that is not installed.
+pub fn fetched(top: &Path, name: &str, path: &str, wanted: &[String], copy: Fetched) -> anyhow::Result<ExitCode> {
     let mut installed = Installed::open(top, name, path)?;
-    let mut head = installed.head() + note;
+    installed.copy = Some(copy);
+    Ok(installed.look(path, wanted, &format!("Paths are seen from {}\n", top.display())))
+}
+
+/// What an npm package has. It goes to standard output.
+fn look_at(folder: &Path, top: &Path, name: &str, asked: &str, wanted: &[String], note: &str) -> anyhow::Result<ExitCode> {
+    let path = asked.trim_start_matches("npm:").trim_end_matches('/');
+    let installed = Installed::open(top, name, path)?;
+    let mut note = note.to_owned() + &parts::note(folder, Language::Script, name, installed.manifest["version"].as_str().unwrap_or_default(), asked);
     if top != folder {
-        head.push_str(&format!("Paths are seen from {}\n", top.display()));
+        note.push_str(&format!("Paths are seen from {}\n", top.display()));
     }
-    // A path nobody can import may still end in a name that is exported.
-    let sub = path[name.len()..].trim_start_matches('/');
-    let mut names: Vec<String> = Vec::new();
-    wanted.iter().flat_map(|name| name.split(',')).filter(|name| !name.is_empty()).for_each(|name| if !names.iter().any(|known| known == name) { names.push(name.to_owned()) });
-    if installed.paths.first().is_none_or(|(first, _)| first != path) && !installed.paths.is_empty() {
-        let known: BTreeSet<String> = installed.paths.iter().map(|(path, _)| path.clone()).collect();
-        let last = sub.rsplit('/').next().filter(|last| !last.is_empty());
-        if last.is_some() {
-            let close = near(&known, path);
-            head.push_str(&format!("`{path}` is not an import path of {name}{}\n", if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) }));
-        }
-        if let Some(last) = last.filter(|last| names.is_empty() && installed.paths.iter().any(|(_, spaces)| spaces.iter().any(|space| space.scope().exports.iter().any(|link| link.name == *last)))) {
-            names.push(last.to_owned());
-        }
-    }
-    if installed.paths.is_empty() && installed.files().is_empty() {
-        return Ok(installed.untyped(&head, sub, &names));
-    }
-    if names.is_empty() {
-        head.push_str(&installed.usage().names().unwrap_or_default());
-        print!("{}", installed.overview(&head, path));
-        return Ok(ExitCode::SUCCESS);
-    }
-    let (text, found) = installed.answer(&head, path, &names);
-    print!("{text}");
-    Ok(if found { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    Ok(installed.look(path, wanted, &note))
 }
 
 impl Declared for Found {
@@ -241,7 +247,7 @@ impl Installed {
         if !own.is_object() {
             bail!("node_modules/{name}/package.json cannot be read");
         }
-        let mut installed = Self { library: Library::default(), top: top.to_path_buf(), name: name.to_owned(), types: dir.clone(), dir, manifest: own, paths: Vec::new(), all: None, scripts: BTreeMap::new() };
+        let mut installed = Self { library: Library::default(), top: top.to_path_buf(), name: name.to_owned(), types: dir.clone(), dir, manifest: own, paths: Vec::new(), all: None, scripts: BTreeMap::new(), shelf: None, copy: None };
         installed.read_paths(path);
         let typed = top.join("node_modules/@types").join(name.trim_start_matches('@').replace('/', "__"));
         if installed.paths.is_empty() && typed.is_dir() {
@@ -249,6 +255,36 @@ impl Installed {
             installed.read_paths(path);
         }
         Ok(installed)
+    }
+
+    /// The command. What it finds goes to standard output.
+    fn look(mut self, path: &str, wanted: &[String], note: &str) -> ExitCode {
+        let mut head = self.head() + note;
+        // A path nobody can import may still end in a name that is exported.
+        let sub = path[self.name.len()..].trim_start_matches('/');
+        let mut names = search::asked(wanted, str::to_owned);
+        if self.paths.first().is_none_or(|(first, _)| first != path) && !self.paths.is_empty() {
+            let known: BTreeSet<String> = self.paths.iter().map(|(path, _)| path.clone()).collect();
+            let last = sub.rsplit('/').next().filter(|last| !last.is_empty());
+            if last.is_some() {
+                let close = near(&known, path);
+                head.push_str(&format!("`{path}` is not an import path of {}{}\n", self.name, if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) }));
+            }
+            if let Some(last) = last.filter(|last| names.is_empty() && self.paths.iter().any(|(_, spaces)| spaces.iter().any(|space| space.scope().exports.iter().any(|link| link.name == *last)))) {
+                names.push(last.to_owned());
+            }
+        }
+        if self.paths.is_empty() && self.files().is_empty() {
+            return self.untyped(&head, sub, &names);
+        }
+        if names.is_empty() {
+            head.push_str(&self.usage().names().unwrap_or_default());
+            print!("{}", retold(self.overview(&head, path), self.copy.as_ref(), &self.name));
+            return ExitCode::SUCCESS;
+        }
+        let (text, found) = self.answer(&head, path, &names);
+        print!("{}", retold(text, self.copy.as_ref(), &self.name));
+        if found { ExitCode::SUCCESS } else { ExitCode::FAILURE }
     }
 
     /// Reads the declarations behind every import path the package lists.
@@ -296,7 +332,7 @@ impl Installed {
         if !guides.is_empty() {
             about.push(format!("guides: {}", guides.join(", ")));
         }
-        format!("{} {}{}\n", self.name, version(&self.manifest), if about.is_empty() { String::new() } else { format!("  ({})", about.join("; ")) })
+        format!("{} {}{}\n{}", self.name, version(&self.manifest), if about.is_empty() { String::new() } else { format!("  ({})", about.join("; ")) }, self.copy.as_ref().map_or("", |copy| &copy.note))
     }
 
     /// Whether everything that a class or an interface is made from was found.
@@ -308,34 +344,7 @@ impl Installed {
 
     /// Where the project uses this package.
     fn usage(&self) -> Usage {
-        Usage::of(&self.top, Language::Script, &self.name)
-    }
-
-    /// Says that there are no types, and where the code begins.
-    fn untyped(&mut self, head: &str, sub: &str, names: &[String]) -> ExitCode {
-        let name = self.name.clone();
-        println!("{head}{name} ships no types, and @types/{} is not installed.", name.trim_start_matches('@').replace('/', "__"));
-        let Some(script) = self.script(sub) else {
-            println!("Its code was not found either.");
-            return ExitCode::FAILURE;
-        };
-        println!("Its code begins in {}", self.shown(&script));
-        let mut missed = names.len();
-        for want in names {
-            let (owner, last) = want.rsplit_once('.').map_or((None, want.as_str()), |(owner, last)| (owner.rsplit('.').next(), last));
-            if let Some((path, line)) = self.defined(std::slice::from_ref(&script), owner, last) {
-                println!("## {want}  code: {}:{line}", self.shown(&path));
-                missed -= 1;
-            } else {
-                println!("## {want}: no line there defines it");
-            }
-        }
-        // Without types, what works here already says the most.
-        let used = self.usage().shown(names).concat();
-        if !used.is_empty() {
-            print!("\n## how this project uses it\n{used}");
-        }
-        if names.is_empty() || missed < names.len() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        Usage::of(self.copy.as_ref().map_or(&self.top, |copy| &copy.folder), Language::Script, &self.name)
     }
 
     /// The file that is run for an import path.
@@ -370,7 +379,7 @@ impl Installed {
             files.sort_by_cached_key(|path| (ending(path) != wanted, std::cmp::Reverse(shared(path)), path.components().count(), path.clone()));
             let mut seen = HashSet::new();
             files.retain(|path| seen.insert(stem(path)));
-            self.all = Some(files.into_iter().filter_map(|path| Some((path.clone(), std::fs::read_to_string(path).ok()?))).collect());
+            self.all = Some(files.into_iter().filter_map(|path| Some((path.clone(), crate::fence::text(path).ok()?))).collect());
         }
         self.all.as_deref().unwrap_or_default()
     }
@@ -626,7 +635,8 @@ impl Installed {
             close.extend(self.library.members_like(head));
         }
         let close = if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) };
-        let head = if held.is_empty() { format!("## {want}: not exported by {}{close}", self.name) } else { format!("## {want}: no export{close}. A member of") };
+        let lost = self.copy.as_ref().and_then(|_| fetch::elsewhere(&self.library.lost(), "npm")).filter(|_| held.is_empty());
+        let head = if let Some(lost) = lost { format!("## {want}: not seen in {}{close}{lost}", self.name) } else if held.is_empty() { format!("## {want}: not exported by {}{close}", self.name) } else { format!("## {want}: no export{close}. A member of") };
         Hit { head, missing: held.is_empty(), found: held, by: true }
     }
 
@@ -659,7 +669,7 @@ impl Installed {
         let named: BTreeSet<String> = self.library.named().iter().filter_map(|name| package(name)).filter(|name| *name != self.name && plain(name)).map(str::to_owned).collect();
         named.into_iter().find_map(|other| {
             let dir = [self.dir.join("node_modules"), self.dir.canonicalize().ok()?.ancestors().find(|dir| dir.ends_with("node_modules"))?.to_path_buf(), self.top.join("node_modules")].into_iter().map(|dir| dir.join(&other)).find(|dir| dir.is_dir())?;
-            let mut next = Self { library: Library::default(), top: self.top.clone(), name: other.clone(), types: dir.clone(), manifest: manifest(&dir), dir, paths: Vec::new(), all: None, scripts: BTreeMap::new() };
+            let mut next = Self { library: Library::default(), top: self.top.clone(), name: other.clone(), types: dir.clone(), manifest: manifest(&dir), dir, paths: Vec::new(), all: None, scripts: BTreeMap::new(), shelf: None, copy: None };
             let found = next.declared(name);
             (!found.is_empty()).then_some((other, found))
         })
@@ -925,7 +935,7 @@ impl Installed {
 
     fn defined(&mut self, files: &[PathBuf], owner: Option<&str>, name: &str) -> Option<(PathBuf, usize)> {
         files.iter().find_map(|path| {
-            let code = self.scripts.entry(path.clone()).or_insert_with(|| std::fs::read_to_string(path).unwrap_or_default());
+            let code = self.scripts.entry(path.clone()).or_insert_with(|| crate::fence::text(path).unwrap_or_default());
             let line = Some(&*code).filter(|code| code.contains(name)).and_then(|code| defines(code, owner, name))?;
             Some((path.clone(), line))
         })
@@ -938,8 +948,17 @@ impl Installed {
         let mut spaces: Vec<(usize, Space)> = Vec::new();
         for want in names {
             let hit = self.find(want);
+            if hit.missing && search::worded(want) {
+                let (head, found) = self.task(want, path);
+                any |= found;
+                pieces.push(Piece { name: want.clone(), head, parts: Vec::new(), asked: true, rank: 0, measure: Measure { docs: SENTENCE, lines: LINES[0], wide: 1200 }, named: false });
+                continue;
+            }
             any |= !hit.missing;
             let mut head = format!("\n{}\n", hit.head);
+            if let Some(line) = Some(&hit).filter(|hit| hit.missing).and_then(|hit| self.alike(want, &hit.head)) {
+                head.push_str(&format!("{line}\n"));
+            }
             let mut parts: Vec<Part<Found>> = Vec::new();
             // Two names may stand for one thing.
             if let Some(first) = hit.found.first()
@@ -998,11 +1017,12 @@ impl Installed {
         } else {
             head.to_owned()
         };
-        let guides = guides::sections(&guides::documents(&self.dir), names, |path| self.shown(path));
+        let names: Vec<String> = names.iter().filter(|name| !search::worded(name)).cloned().collect();
+        let guides = guides::sections(&guides::documents(&self.dir), &names, |path| self.shown(path));
         let named = asked.iter().take(pieces.iter().filter(|piece| piece.asked).map(|piece| piece.parts.len()).sum()).cloned().collect::<Vec<_>>();
         let mut bodies: Vec<String> = Vec::new();
         named.iter().filter_map(|found| self.body(found)).for_each(|body| if !bodies.contains(&body) { bodies.push(body) });
-        (fit(head, path, pieces, &guides, &[("how this project uses it", self.usage().shown(names)), ("how it is written", bodies)], ENOUGH), any)
+        (fit(head, path, pieces, &guides, &[("how this project uses it", self.usage().shown(&names)), ("how it is written", bodies)], match &self.copy { _ if names.is_empty() => "", Some(_) => fetch::ENOUGH, None => ENOUGH }), any)
     }
 
     /// Shows what a small namespace holds instead of its names alone.
@@ -1235,14 +1255,14 @@ pub fn announcement(folder: &Path) -> Option<String> {
     if packages {
         out.push_str(&format!(
             "Before you use an installed npm package, run `{program} look <package> <names>`. It prints what the installed version declares for all of them at once: import path, signature, every option with what it does, what is deprecated, where it is declared, how it is written when that is short, and what the guides of the package say about it.\n\
-             Ask for everything you need in one call, members and types too: `{program} look bullmq Worker Queue.add JobsOptions`. Without names it lists the exports.\n"
+             Ask for everything you need in one call, members and types too: `{program} look bullmq Worker Queue.add JobsOptions`. A name you do not know is found by what it does, in quotes: `{program} look bullmq \"retry a job\"`. Without names it lists the exports.\n"
         ));
     }
     if crates_too {
         out.push_str(&named("Crates here", crates));
         out.push_str(&format!(
             "Before you use a crate, run `{program} look <crate> <names>`{}. It prints what the locked version declares for all of them at once: the path to `use`, signature, fields and methods, how to make one, the feature it needs and whether that is on here, what is deprecated, and an example from its docs.\n\
-             Ask for everything you need in one call, methods and modules too: `{program} look tokio spawn mpsc::channel Runtime::block_on`. Without names it lists what is public.\n",
+             Ask for everything you need in one call, methods and modules too: `{program} look tokio spawn mpsc::channel Runtime::block_on`. A name you do not know is found by what it does, in quotes: `{program} look tokio \"run blocking code\"`. Without names it lists what is public.\n",
             if packages { ", too" } else { "" }
         ));
     }
@@ -1250,7 +1270,7 @@ pub fn announcement(folder: &Path) -> Option<String> {
         out.push_str(&named("Python packages here", python));
         out.push_str(&format!(
             "Before you use an installed Python package, run `{program} look <package> <names>`{}. It prints what the installed version declares for all of them at once: the path to import, signature, what each parameter does, fields and methods, how to make one, what is deprecated, and an example from its docs.\n\
-             Ask for everything you need in one call, methods and modules too: `{program} look httpx AsyncClient.post Timeout`. Without names it lists what is public.\n",
+             Ask for everything you need in one call, methods and modules too: `{program} look httpx AsyncClient.post Timeout`. A name you do not know is found by what it does, in quotes: `{program} look httpx \"set a timeout\"`. Without names it lists what is public.\n",
             if packages || crates_too { ", too" } else { "" }
         ));
     }

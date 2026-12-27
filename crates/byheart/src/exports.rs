@@ -71,7 +71,7 @@ pub fn target(value: &Value) -> Option<&str> {
 }
 
 pub fn manifest(dir: &Path) -> Value {
-    std::fs::read_to_string(dir.join("package.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    crate::fence::text(dir.join("package.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
 /// Whether something can be loaded from here: a file, with its ending or
@@ -169,7 +169,7 @@ pub fn left_out(dir: &Path, subpath: &str) -> Vec<String> {
     let manifest = manifest(dir);
     let key = if subpath.is_empty() { ".".to_owned() } else { format!("./{subpath}") };
     let Some(path) = led(&manifest["exports"][&key], &["node", "import", "default"]) else { return Vec::new() };
-    let code = std::fs::read_to_string(dir.join(path.trim_start_matches("./"))).unwrap_or_default();
+    let code = crate::fence::text(dir.join(path.trim_start_matches("./"))).unwrap_or_default();
     let imports = |name: &&String| regex(&format!(r#"(?m)^\s*(?:import|export|\}})(?:[^;"'\n]*\bfrom)?\s*["']{}["']"#, regex::escape(name))).is_match(&code);
     let peers = manifest["peerDependenciesMeta"].as_object().into_iter().flatten().filter(|(_, about)| about["optional"] == true).map(|(name, _)| name);
     peers.filter(|name| plain(name)).filter(imports).cloned().collect()
@@ -336,7 +336,7 @@ fn added(file: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let Some(dir) = file.parent() else { return out };
     let beside = std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).filter(|other| other != file && declares(other));
-    for code in beside.filter_map(|other| std::fs::read_to_string(other).ok()).filter(|code| code.contains("declare module")) {
+    for code in beside.filter_map(|other| crate::fence::text(other).ok()).filter(|code| code.contains("declare module")) {
         let code = blank(&code, Language::Script);
         let here = |head: &str| AMBIENT.captures(head).is_some_and(|hit| hit[1].starts_with('.') && declaration(&dir.join(&hit[1])).is_some_and(|path| path.components().eq(file.components())));
         out.extend(blocks(&code).into_iter().filter(|(head, _)| here(head)).filter_map(|(_, body)| listed(body, true)).flat_map(|(names, _)| names));
@@ -354,7 +354,7 @@ pub fn names(file: &Path, path: &str) -> Option<BTreeSet<String>> {
         if !seen.insert(file.clone()) {
             continue;
         }
-        let code = blank(&std::fs::read_to_string(&file).ok()?, Language::Script);
+        let code = blank(&crate::fence::text(&file).ok()?, Language::Script);
         let declares = declares(&file);
         // `declare module "x"` holds what x exports, in whatever file of the
         // package it stands. For another package it only adds something.

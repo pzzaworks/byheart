@@ -87,6 +87,15 @@ fn below(folder: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Where a project keeps its environment.
+const INSIDE: [&str; 4] = [".venv", "venv", ".pixi/envs/default", "__pypackages__"];
+
+/// The environments that a folder has itself.
+pub fn within(dir: &Path) -> impl Iterator<Item = Env> + use<> {
+    let dir = dir.to_path_buf();
+    INSIDE.into_iter().filter_map(move |name| Env::open(&dir.join(name)))
+}
+
 /// The environments that code in this folder may run in, the likeliest first.
 pub fn environments(folder: &Path) -> Vec<Env> {
     // Someone who stands inside an environment asks for that one.
@@ -94,7 +103,7 @@ pub fn environments(folder: &Path) -> Vec<Env> {
     let named = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty()).map(PathBuf::from);
     let (up, chosen) = (above(folder), named("UV_PROJECT_ENVIRONMENT"));
     let chosen = chosen.iter().flat_map(|dir| up.iter().map(move |up| up.join(dir)));
-    let inside = |dir: &PathBuf| [".venv", "venv", ".pixi/envs/default", "__pypackages__"].map(|name| dir.join(name));
+    let inside = |dir: &PathBuf| INSIDE.map(|name| dir.join(name));
     let active = ["VIRTUAL_ENV", "CONDA_PREFIX"].into_iter().filter_map(named);
     let mut out: Vec<Env> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -133,7 +142,7 @@ fn version(text: &str) -> Option<(u32, u32)> {
 
 impl Env {
     fn open(root: &Path) -> Option<Self> {
-        let settings = std::fs::read_to_string(root.join("pyvenv.cfg")).unwrap_or_default();
+        let settings = crate::fence::text(root.join("pyvenv.cfg")).unwrap_or_default();
         let setting = |names: &[&str]| settings.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| names.contains(&key.trim())).map(|(_, value)| value.trim().to_owned());
         let mut sites: Vec<PathBuf> = Vec::new();
         let mut found = None;
@@ -171,6 +180,14 @@ impl Env {
         Some(out)
     }
 
+    /// A folder with one package that is not installed. No file in it can lead to
+    /// another folder.
+    pub fn alone(dir: &Path) -> Self {
+        let site = [dir.join("src"), dir.to_path_buf()].into_iter().find(|dir| described(dir)).unwrap_or_else(|| dir.to_path_buf());
+        let (library, version) = on_path(None).map_or((None, (3, 14)), |(library, version)| (Some(library), version));
+        Self { paths: vec![site.clone()], sites: vec![site], linked: BTreeMap::new(), library, version, dists: OnceCell::new() }
+    }
+
     /// Whether it is Python itself that is read here.
     pub fn is_python(&self) -> bool {
         self.library.is_none() && self.sites[0].join("os.py").is_file()
@@ -188,7 +205,7 @@ impl Env {
         for site in self.sites.clone() {
             let mut files: Vec<PathBuf> = std::fs::read_dir(&site).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|end| end == "pth")).collect();
             files.sort();
-            for text in files.iter().filter_map(|path| std::fs::read_to_string(path).ok()) {
+            for text in files.iter().filter_map(|path| crate::fence::text(path).ok()) {
                 for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
                     if line.starts_with("import ") || line.starts_with("import\t") {
                         let name = line.trim_start_matches("import").trim().split([';', ' ', ',']).next().unwrap_or_default();
@@ -269,9 +286,40 @@ impl Env {
     }
 }
 
+/// Whether a folder has what says which package is in it.
+fn described(dir: &Path) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).any(|entry| entry.file_name().to_string_lossy().ends_with(".dist-info"))
+}
+
+/// Writes down for a source package what an installed one has: its description,
+/// and which modules are the package. The others in there build and test it.
+pub fn settle(dir: &Path, name: &str, version: &str) -> anyhow::Result<()> {
+    let base = Some(dir.join("src")).filter(|src| src.is_dir()).unwrap_or_else(|| dir.to_path_buf());
+    let file = |top: &str| [format!("{top}/__init__.py"), format!("{top}/__init__.pyi"), format!("{top}.py")].into_iter().find(|file| base.join(file).is_file());
+    let inside = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).collect::<Vec<_>>();
+    let listed: Vec<String> = [&base, dir].into_iter().flat_map(inside).filter(|path| path.extension().is_some_and(|end| end == "egg-info")).filter_map(|path| crate::fence::text(path.join("top_level.txt")).ok()).flat_map(|text| text.lines().map(|line| line.trim().to_owned()).collect::<Vec<_>>()).filter(|top| !top.contains(['/', '\\', '.'])).collect();
+    let mut tops: BTreeSet<String> = listed.iter().filter_map(|top| file(top)).collect();
+    if tops.is_empty() {
+        let own: Vec<String> = inside(&base).iter().filter_map(|path| path.file_stem()?.to_str().map(str::to_owned)).collect();
+        let named = own.iter().filter(|top| plainly(top) == plainly(name)).filter_map(|top| file(top));
+        tops = named.collect();
+        // Nothing but the package stands in a folder that is only for that.
+        if tops.is_empty() && base != dir {
+            tops = own.iter().filter_map(|top| file(top)).collect();
+        }
+    }
+    anyhow::ensure!(!tops.is_empty(), "there is only its source, which does not say plainly what its modules are");
+    let info = base.join(format!("{}-{version}.dist-info", name.replace(['-', '.'], "_")));
+    std::fs::create_dir_all(&info)?;
+    let about = crate::fence::text(dir.join("PKG-INFO")).unwrap_or_else(|_| format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"));
+    std::fs::write(info.join("METADATA"), about)?;
+    std::fs::write(info.join("RECORD"), tops.iter().map(|file| format!("{file},,\n")).collect::<String>())?;
+    Ok(())
+}
+
 /// The folder that a package was installed from, to change it there.
 fn editable(info: &Path) -> Option<PathBuf> {
-    let link: Value = serde_json::from_str(&std::fs::read_to_string(info.join("direct_url.json")).ok()?).ok()?;
+    let link: Value = serde_json::from_str(&crate::fence::text(info.join("direct_url.json")).ok()?).ok()?;
     link["dir_info"]["editable"].as_bool().filter(|editable| *editable)?;
     let path = link["url"].as_str()?.strip_prefix("file://")?.replace("%20", " ");
     // `/C:/project`
@@ -319,7 +367,7 @@ fn on_path(wanted: Option<(u32, u32)>) -> Option<(PathBuf, (u32, u32))> {
 /// `MAPPING = {'name': '/path/src/name'}` in the finder of an editable install.
 fn mapping(file: &Path) -> Vec<(String, PathBuf)> {
     static PAIR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"['"]([\w.]+)['"]\s*:\s*['"]([^'"]+)['"]"#).expect("a valid pattern"));
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let text = crate::fence::text(file).unwrap_or_default();
     let Some((_, table)) = text.split_once("MAPPING") else { return Vec::new() };
     let table = table.split_once('{').and_then(|(_, rest)| rest.split_once('}')).map(|(table, _)| table).unwrap_or_default();
     PAIR.captures_iter(table).map(|hit| (hit[1].to_owned(), PathBuf::from(hit[2].replace("\\\\", "\\")))).collect()
@@ -327,7 +375,7 @@ fn mapping(file: &Path) -> Vec<(String, PathBuf)> {
 
 impl Dist {
     fn text(&self, file: &str) -> Option<String> {
-        std::fs::read_to_string(self.info.join(file)).ok()
+        crate::fence::text(self.info.join(file)).ok()
     }
 
     /// The file with what the package says about itself.
@@ -344,7 +392,7 @@ impl Dist {
 
     pub fn facts(&self) -> &Facts {
         self.facts.get_or_init(|| {
-            let text = std::fs::read_to_string(self.about()).unwrap_or_default();
+            let text = crate::fence::text(self.about()).unwrap_or_default();
             let mut out = Facts::default();
             for (key, value) in text.lines().take_while(|line| !line.is_empty()).filter_map(|line| line.split_once(": ")) {
                 match key {
@@ -381,7 +429,7 @@ impl Dist {
                 out.clear();
                 out.extend(self.text("top_level.txt").unwrap_or_default().lines().map(|line| line.trim().replace('/', ".")).filter(|line| !line.is_empty()));
                 let source = self.source();
-                for dir in files.iter().filter(|file| file.ends_with(".pth")).filter_map(|file| std::fs::read_to_string(self.site.join(file)).ok()).flat_map(|text| text.lines().map(PathBuf::from).collect::<Vec<_>>()).filter(|dir| dir.is_dir()) {
+                for dir in files.iter().filter(|file| file.ends_with(".pth")).filter_map(|file| crate::fence::text(self.site.join(file)).ok()).flat_map(|text| text.lines().map(PathBuf::from).collect::<Vec<_>>()).filter(|dir| dir.is_dir()) {
                     // The folder of a whole project also has its tests.
                     let named = |name: &str| plainly(name) == plainly(&self.name);
                     let all: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path()).filter(|path| path.join("__init__.py").is_file()).filter_map(|path| Some(path.file_name()?.to_str()?.to_owned())).collect();
@@ -459,7 +507,7 @@ pub fn asked(folder: &Path) -> Vec<Asked> {
 }
 
 fn manifests(dir: &Path, out: &mut Vec<Asked>) {
-    if let Some(own) = std::fs::read_to_string(dir.join("pyproject.toml")).ok().and_then(|text| toml::from_str::<Value>(&text).ok()) {
+    if let Some(own) = crate::fence::text(dir.join("pyproject.toml")).ok().and_then(|text| toml::from_str::<Value>(&text).ok()) {
         let mut take = |value: &Value, group: Option<&str>| match value {
             Value::Array(list) => out.extend(list.iter().filter_map(Value::as_str).filter_map(|line| requirement(line, group))),
             // Poetry has a table.
@@ -490,7 +538,7 @@ fn manifests(dir: &Path, out: &mut Vec<Asked>) {
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         // `requirements-dev.txt`, and `requirements/test.txt`
         let group = ["dev", "test", "lint", "doc"].iter().any(|word| name.contains(word)).then(|| format!("file {}", path.strip_prefix(dir).unwrap_or(&path).display()));
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = crate::fence::text(&path).unwrap_or_default();
         out.extend(text.lines().filter_map(|line| requirement(line, group.as_deref())));
     }
 }

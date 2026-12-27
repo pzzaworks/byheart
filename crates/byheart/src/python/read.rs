@@ -202,7 +202,7 @@ struct Reader<'a> {
 
 /// Reads a file for a version of Python.
 pub fn read(file: &Path, python: (u32, u32)) -> Option<Module> {
-    let text = String::from_utf8_lossy(&std::fs::read(file).ok()?).into_owned();
+    let text = String::from_utf8_lossy(&crate::fence::bytes(file).ok()?).into_owned();
     let stub = file.extension().is_some_and(|end| end == "pyi");
     let parsed = ruff_python_parser::parse_unchecked_source(&text, if stub { PySourceType::Stub } else { PySourceType::Python });
     let lines: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();

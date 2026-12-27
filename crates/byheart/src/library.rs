@@ -1,7 +1,7 @@
 //! The declarations of installed packages, read when they are needed, and the
 //! way from a name to what it stands for.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -140,13 +140,20 @@ impl Library {
     pub fn load(&mut self, path: &Path) -> Option<Rc<File>> {
         // One file has many names: `./a/../b`, or a link that pnpm made.
         let path = path.canonicalize().ok()?;
-        self.files.entry(path).or_insert_with_key(|path| Some(Rc::new(File { path: path.clone(), code: Code::read(std::fs::read_to_string(path).ok()?) }))).clone()
+        self.files.entry(path).or_insert_with_key(|path| Some(Rc::new(File { path: path.clone(), code: Code::read(crate::fence::text(path).ok()?) }))).clone()
     }
 
     /// The modules that were named by what was read so far.
     pub fn named(&self) -> HashSet<String> {
         let files = self.files.values().flatten();
         files.flat_map(|file| file.code.scope.imports.iter().chain(&file.code.scope.exports).filter_map(|link| link.from.clone()).chain(file.code.scope.stars.iter().cloned())).collect()
+    }
+
+    /// The packages that what was read so far hands on whole, and that are not here.
+    pub fn lost(&mut self) -> BTreeSet<String> {
+        let files: Vec<Rc<File>> = self.files.values().flatten().cloned().collect();
+        let all = files.iter().flat_map(|file| file.code.scope.stars.iter().map(move |star| (file, star))).filter(|(_, star)| !star.starts_with('.'));
+        all.filter(|(file, star)| self.open(file, star).is_empty()).map(|(_, star)| star.clone()).collect()
     }
 
     /// What code that imports `path` finds in this file.

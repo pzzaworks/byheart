@@ -1,5 +1,5 @@
-//! Opens the addresses that were written by heart. This is the one thing here
-//! that uses the network, so it only happens when somebody asks for it.
+//! Opens the addresses that were written by heart. This uses the network, so it
+//! only happens when somebody asks for it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, ToSocketAddrs};

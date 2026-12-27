@@ -95,6 +95,7 @@ The transcript knows the difference: it holds everything the agent read before i
 ## Features
 
 - **One answer for a package.** `byheart look <package> <names>` follows re-exports, inherited options and generics, and prints what the names need to be used. A wrong name gets the closest real ones.
+- **Finds a name by what it does.** `byheart look bullmq "retry a job"` answers with the few declarations that fit these words best. See [Without the name](#without-the-name).
 - **Reads Rust crates, too.** `byheart look <crate> <names>` gives the path for `use`, the methods, how a value is made, and the features a name needs. See [Rust crates](#rust-crates).
 - **And Python packages.** `byheart look <package> <names>` gives the import line, the signature, inherited methods, and the extras a name needs. No Python is started. See [Python packages](#python-packages).
 - **Shows how your project uses it.** The answer has the calls that are already in your code, each with its place, so the next one looks like yours.
@@ -113,7 +114,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
 - **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
 - **Opens links, if you ask.** With `--links`, web addresses written from memory are opened. You hear which ones lead nowhere, and what the others are titled.
-- **Stays local.** One binary, no account, no server, no telemetry. Only `--links` uses the network.
+- **Stays local.** One binary, no account, no server, no telemetry. Only `--links` and `look --fetch` use the network.
 
 ## Installation
 
@@ -154,6 +155,7 @@ Ask for a package yourself, too:
 ```bash
 byheart look zod                  # everything it exports, by import path
 byheart look zod ZodError z.email # these names, with all that they need
+byheart look bullmq "retry a job" # what does this, when you do not know its name
 byheart look clap Parser Arg      # a Rust crate, in the version of Cargo.lock
 byheart look httpx Client.get     # a Python package, from the environment of the project
 ```
@@ -179,7 +181,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module, and a module of Python itself: `byheart look asyncio gather`. If two of them share a name, `npm:name`, `crate:name` or `py:name` picks one |
+| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module, and a module of Python itself: `byheart look asyncio gather`. If two of them share a name, `npm:name`, `crate:name` or `py:name` picks one. Words in quotes find a name by what it does. `--fetch` reads a package that is not installed |
 | `byheart changed <package>` | Compares the installed version with the one before, for the names that this project uses. `--from 1.4.0` names the older one. Exits with 1 when something changed, 2 when the two cannot be compared |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
@@ -190,6 +192,60 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
 
 `--repo <path>` looks at another repository than the current folder. `blame` then finds a relative path there too, also when the current folder has a file of the same name.
+
+### Without the name
+
+Say in quotes what it should do:
+
+```console
+$ byheart look bullmq "retry a job"
+bullmq 5.10.0
+
+## retry a job: what fits best, by names and doc comments
+Queue.retryJobs  from 'bullmq'  node_modules/bullmq/dist/esm/classes/queue.d.ts:255
+  retryJobs(opts?: { count?: number; state?: FinishedStatus; timestamp?: number; }): Promise<void>; // Retry all the failed or completed jobs
+Job.retry  from 'bullmq'  node_modules/bullmq/dist/esm/classes/job.d.ts:385
+  retry(state?: FinishedStatus): Promise<void>; // Attempts to retry the job
+DefaultJobOptions.backoff  from 'bullmq'  node_modules/bullmq/dist/esm/interfaces/base-job-options.d.ts:29
+  backoff?: number | BackoffOptions; // Backoff setting for automatic retries if the job fails
+```
+
+Real output, shortened. It compares your words with names, parameters, options and doc comments, knows common pairs such as retry and attempts, and gives at most six results, the best first. It works for npm packages, Rust crates and Python packages. It compares words and does not understand them, so other words may find what the first ones did not.
+
+### Several versions in one repository
+
+When another part of the repository has another version of the package, the answer says which one it read and how to see the other:
+
+```text
+queue 5.2.0
+Read 5.2.0 of apps/web, but apps/api has 4.9.1: byheart look queue --repo ../api
+```
+
+The parts are the folders with a manifest of their own, up to four folders below the root of the Git repository, without what `.gitignore` leaves out.
+
+### Without installing
+
+`byheart look <package>[@version] [names] --fetch` reads a package that the project does not have:
+
+```console
+$ byheart look npm:p-retry Options.retries --fetch
+p-retry 9.0.0
+NOT installed in this project: this is a copy from registry.npmjs.org, only to be read
+
+## Options.retries  from 'p-retry'
+node_modules/p-retry/index.d.ts:153
+// The maximum amount of times to retry the operation. Must be a non-negative integer or `Infinity`; default: 10
+readonly retries?: number | undefined;
+```
+
+Real output, shortened. The package comes from npm, crates.io or PyPI, and the first lines say that your project does not have it.
+
+- Only the registry's own hosts are opened, with `curl` over `https`, and a redirect is not followed.
+- The file has to match the checksum of the registry: sha512 for npm, sha256 for the others.
+- An archive with a link in it, or with a path that leads out of its folder, is refused as a whole. So is one of more than 64 MB, or of more than 512 MB when it is unpacked.
+- Nothing in the package is run. It is kept in Byheart's own folder in your cache (`~/Library/Caches/byheart` or `~/.cache/byheart`), which you can delete at any time. Your project is not touched.
+- While a copy is read, only its own files are opened, whatever paths it names. For Python, the library of your Python counts too.
+- The packages it depends on are not downloaded. When a name may come from one of them, the answer says so.
 
 ### Rust crates
 
@@ -213,7 +269,7 @@ pub enum ChangeTag {
 
 ```
 
-Real output, shortened. The answer is read from the source on your disk. Nothing is built, and nothing is fetched.
+Real output, shortened. The answer is read from the source on your disk. Nothing is built, and nothing is fetched without `--fetch`.
 
 - **The locked version.** `Cargo.lock` says which one, and the nearest `Cargo.toml` says which when several are locked. Crates from the registry, from Git, from a path and from the workspace are found, also under the name you gave them.
 - **The path to import.** It follows `pub use` through modules and other crates, so `Parser` comes from `clap`, not from `clap_builder`.
@@ -259,7 +315,7 @@ class Limits:
 ## http2: an extra, off here, since h2 is not installed. Turn it on with: uv add "httpx[http2]"
 ```
 
-Real output, shortened. The answer is read from the files of the environment. No Python and no package manager is started, and nothing is fetched.
+Real output, shortened. The answer is read from the files of the environment. No Python and no package manager is started, and nothing is fetched without `--fetch`.
 
 - **The installed version.** The environment is `.venv` or `venv` in the folder or above it, or the one that `VIRTUAL_ENV`, `CONDA_PREFIX` or `UV_PROJECT_ENVIRONMENT` names. Editable installs and packages that share a namespace are found.
 - **Both names.** `beautifulsoup4` and `bs4` are the same package, and the answer says what to write in code.
@@ -429,13 +485,15 @@ With packages it knows, it saves a step or two: over six larger jobs with BullMQ
 
 Rust crates, ten jobs with Opus 5.6 where the program had to compile and give the right answer. All ten were right both ways, in 4.2 steps instead of 6.6, 51 seconds instead of 81, and for $0.35 instead of $0.45.
 
+Python packages, five jobs with loro, biscuit-python, whenever, cyclopts and rocksdict, five times each on both sides with Opus 5.6. All 50 programs were right. With Byheart a job took 4.7 steps instead of 7.1, 52 seconds instead of 69, and $0.34 instead of $0.45. Python was started 7.0 times instead of 12.4.
+
 The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote 597 names, 316 of them by heart. Byheart confirmed 315 in the installed packages, left one open and raised no false alarm. Full write-up: [Off book](https://byheart.pzza.works/research/off-book).
 
 ## When to use it
 
 Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-`look` reads npm packages with type declarations, the source of Rust crates, and the stubs or the source of Python packages. For an npm package without types it says where a name stands in the code. `byheart changed` compares npm packages, Rust crates and Python packages. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, in Python and Rust by Byheart itself, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations, the source of Rust crates, and the stubs or the source of Python packages. For an npm package without types it reads the parameters, their defaults and the JSDoc comments from the code, and says so. Where an export cannot be followed with certainty, it says where the name stands. `byheart changed` compares npm packages, Rust crates and Python packages. Run both where the packages are installed. Calls are checked in JavaScript and TypeScript with `tsc` 5 or newer, in Python and Rust by Byheart itself, and deprecated names with `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. A name that holds exists in the installed version. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

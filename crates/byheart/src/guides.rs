@@ -89,7 +89,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 
 /// What a package keeps in the places where guides are.
 pub fn documents(dir: &Path) -> Vec<Document> {
-    files(dir).into_iter().filter_map(|path| Some(Document { text: std::fs::read_to_string(&path).ok()?, prose: path.extension().is_some_and(|end| end == "md" || end == "mdx"), path })).collect()
+    files(dir).into_iter().filter_map(|path| Some(Document { text: crate::fence::text(&path).ok()?, prose: path.extension().is_some_and(|end| end == "md" || end == "mdx"), path })).collect()
 }
 
 /// The best sections, each with the line that leads to it.

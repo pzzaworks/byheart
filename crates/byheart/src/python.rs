@@ -10,18 +10,24 @@ pub mod paths;
 mod print;
 mod read;
 mod site;
+mod tasks;
 mod world;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::LazyLock;
 
+use anyhow::Context;
 use regex::Regex;
 
 use crate::answer::{BODY, Block, LINES, Line, MOST, Part, Piece, TAIL, USED_LINES, close, fit, optional, said, wide};
 use crate::changed::{Said, Told, Version};
+use crate::fetch::{self, Fetched, retold};
 use crate::guides::{self, Document};
+use crate::parts;
+use crate::search;
 use crate::show::{Measure, SENTENCE};
 use crate::claim::{Language, comes_with_python};
 use crate::usage::Usage;
@@ -64,6 +70,10 @@ pub struct Reader {
     folder: PathBuf,
     /// The modules that the project takes each name from.
     taken: BTreeMap<String, BTreeSet<String>>,
+    /// What it declares, for a search by what that does.
+    shelf: OnceCell<tasks::Shelf>,
+    /// It is not installed, and this is only a copy to be read.
+    copy: Option<Fetched>,
 }
 
 /// A declaration, and what else is to be said about it.
@@ -243,6 +253,19 @@ pub fn names(folder: &Path, asked: &str) -> anyhow::Result<BTreeSet<String>> {
     }
 }
 
+/// Makes a source package look as if it was installed.
+pub use site::settle;
+
+/// A copy of a package that is not installed.
+pub fn fetched(dir: &Path, asked: &str, copy: Fetched) -> anyhow::Result<Reader> {
+    let env = Env::alone(dir);
+    // What a class has from one of Python itself is read there.
+    env.library.iter().for_each(|library| crate::fence::also(library));
+    let choice = within(&env, asked).with_context(|| format!("{asked} has no modules that can be read: {}", dir.display()))?;
+    let reader = Reader::new(&copy.folder, env, choice, Vec::new());
+    Ok(Reader { copy: Some(copy), ..reader })
+}
+
 /// Whether a package is here, and then whether the project asks for it itself.
 pub fn asks(folder: &Path, asked: &str) -> Option<bool> {
     let wanted = site::asked(folder);
@@ -252,6 +275,11 @@ pub fn asks(folder: &Path, asked: &str) -> Option<bool> {
 /// The version of a package that is installed here.
 pub fn version(folder: &Path, asked: &str) -> Option<String> {
     site::environments(folder).iter().find_map(|env| within(env, asked).and_then(|choice| Some(env.dists().get(*choice.dists.first()?)?.version.clone())))
+}
+
+/// The version of a package in the environment of each of these folders.
+pub fn parts(dirs: &[PathBuf], name: &str) -> Vec<parts::Part> {
+    dirs.iter().filter_map(|dir| Some((dir.clone(), site::within(dir).find_map(|env| Some(env.dist(name)?.version.clone()))?))).collect()
 }
 
 /// The packages that the project of a folder asks for, with their versions.
@@ -322,7 +350,7 @@ impl Reader {
         let place = world.unit(&choice.tops[0]).and_then(|unit| unit.sides.first().map(|side| side.file.clone()).or_else(|| unit.compiled.clone()).or_else(|| unit.dirs.first().cloned()));
         // An editable install is told from its own folder.
         let base = world.env.paths.iter().filter(|dir| place.as_ref().is_some_and(|place| place.starts_with(dir))).max_by_key(|dir| dir.components().count()).cloned().or_else(|| place.as_ref().and_then(|place| place.parent()?.parent().map(Path::to_path_buf))).unwrap_or_else(|| world.env.sites[0].clone());
-        Self { world, dists: choice.dists, tops: choice.tops, inside: choice.inside, asked, base, folder: folder.to_path_buf(), taken: BTreeMap::new() }
+        Self { world, dists: choice.dists, tops: choice.tops, inside: choice.inside, asked, base, folder: folder.to_path_buf(), taken: BTreeMap::new(), shelf: OnceCell::new(), copy: None }
     }
 
     pub fn usage(&self) -> Usage {
@@ -337,14 +365,14 @@ impl Reader {
         self.dist().map_or_else(|| self.tops[0].clone(), |dist| dist.title())
     }
 
+    /// What to say of other versions that other parts of the repository have.
+    pub fn parts(&self, folder: &Path, asked: &str) -> String {
+        self.dist().map(|dist| parts::note(folder, Language::Python, &dist.name, &dist.version, asked)).unwrap_or_default()
+    }
+
     /// The command. What it finds goes to standard output.
     pub fn look(self, wanted: &[String], note: &str) -> ExitCode {
-        let mut names: Vec<String> = Vec::new();
-        for name in wanted.iter().flat_map(|name| name.split(',')).map(plain).filter(|name| !name.is_empty()) {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+        let mut names = search::asked(wanted, plain);
         let mut module = None;
         if !self.inside.is_empty() {
             let inside = self.inside.join(".");
@@ -353,12 +381,12 @@ impl Reader {
             if module.is_none() && names.is_empty() {
                 names.push(inside);
             } else if !names.is_empty() {
-                names.iter_mut().for_each(|name| if !self.rooted(name) { *name = format!("{inside}.{name}") });
+                names.iter_mut().for_each(|name| if !self.rooted(name) && !search::worded(name) { *name = format!("{inside}.{name}") });
             }
         }
         let head = self.head() + note;
         let (text, found) = if names.is_empty() { (self.overview(&head, module), true) } else { self.answer(&head, &names) };
-        print!("{text}");
+        print!("{}", retold(text, self.copy.as_ref(), &self.tops[0]));
         // Nothing comes after this, and to take it all apart takes time.
         std::mem::forget(self);
         if found { ExitCode::SUCCESS } else { ExitCode::FAILURE }
@@ -386,6 +414,7 @@ impl Reader {
         let about = if about.is_empty() { String::new() } else { format!("  ({})", about.join("; ")) };
         let version = self.dist().map(|dist| dist.version.clone()).filter(|version| !version.is_empty()).unwrap_or_else(|| if env.is_python() { format!("of Python {}.{}", env.version.0, env.version.1) } else { "without a version".into() });
         let mut out = format!("{} {version}{about}\n", self.name());
+        out.extend(self.copy.as_ref().map(|copy| copy.note.as_str()));
         out.push_str(&format!("Files are seen from {}\n", self.base.display()));
         if plainly(&self.name()) != plainly(&self.tops[0]) || self.name().to_lowercase() != self.tops[0].to_lowercase() && self.name().replace(['-', '.'], "_").to_lowercase() != self.tops[0].to_lowercase() {
             out.push_str(&format!("In code it is called `{}`\n", self.tops[0]));
@@ -425,7 +454,7 @@ impl Reader {
         let has = |file: &str| self.folder.ancestors().take(6).any(|dir| dir.join(file).is_file());
         let what = if what.contains('[') { format!("\"{what}\"") } else { what.to_owned() };
         // An environment that uv made has no pip in it.
-        let uv = self.world.env.sites[0].ancestors().take(5).find_map(|dir| std::fs::read_to_string(dir.join("pyvenv.cfg")).ok()).is_some_and(|text| text.lines().any(|line| line.starts_with("uv =")));
+        let uv = self.world.env.sites[0].ancestors().take(5).find_map(|dir| crate::fence::text(dir.join("pyvenv.cfg")).ok()).is_some_and(|text| text.lines().any(|line| line.starts_with("uv =")));
         if has("uv.lock") || uv && has("pyproject.toml") && !has("poetry.lock") {
             format!("uv add {what}")
         } else if has("poetry.lock") {
@@ -1612,7 +1641,16 @@ impl Reader {
         let (mut samples, mut bodies): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
         let mut files: BTreeSet<String> = BTreeSet::new();
         for want in names {
-            let hit = self.find(want);
+            if search::worded(want) {
+                let (head, found) = self.task(want);
+                any |= found;
+                pieces.push(Piece { name: want.clone(), head, parts: Vec::new(), asked: true, rank: 0, measure: Measure { docs: SENTENCE, lines: LINES[0], wide: 1200 }, named: false });
+                continue;
+            }
+            let mut hit = self.find(want);
+            if let Some(line) = Some(&hit).filter(|hit| hit.missing).and_then(|hit| self.alike(want, &hit.head)) {
+                hit.head.push_str(&format!("\n{line}"));
+            }
             any |= !hit.missing;
             let mut parts = Vec::new();
             for shown in hit.shown {
@@ -1650,8 +1688,9 @@ impl Reader {
             let shown = self.declare(&spot, true);
             pieces.push(Piece { name: shown.block.name.clone(), head: std::mem::take(&mut title), parts: vec![Part { before: shown.before, found: shown.block }], asked: false, rank, measure: Measure { docs: SENTENCE, lines: USED_LINES, wide: 400 }, named: false });
         }
-        let guides = guides::sections(&self.documents(&files), names, |path| self.shown(path));
-        (fit(head, &self.tops[0], pieces, &guides, &[("how this project uses it", self.usage().shown(names)), ("examples from its docs", samples), ("how it is written", bodies)], ENOUGH), any)
+        let names: Vec<String> = names.iter().filter(|name| !search::worded(name)).cloned().collect();
+        let guides = guides::sections(&self.documents(&files), &names, |path| self.shown(path));
+        (fit(head, &self.tops[0], pieces, &guides, &[("how this project uses it", self.usage().shown(&names)), ("examples from its docs", samples), ("how it is written", bodies)], match &self.copy { _ if names.is_empty() => "", Some(_) => fetch::ENOUGH, None => ENOUGH }), any)
     }
 
     /// The types behind the asked ones, each once and those that matter first,
@@ -1694,7 +1733,7 @@ impl Reader {
                 let walk = ignore::WalkBuilder::new(dir.join(".agents")).standard_filters(false).build().filter_map(Result::ok).map(|entry| entry.into_path());
                 let mut own: Vec<PathBuf> = walk.filter(|path| path.extension().is_some_and(|end| end == "md")).collect();
                 own.sort();
-                out.extend(own.into_iter().filter_map(|path| Some(Document { text: std::fs::read_to_string(&path).ok()?, path, prose: true })));
+                out.extend(own.into_iter().filter_map(|path| Some(Document { text: crate::fence::text(&path).ok()?, path, prose: true })));
             }
         }
         for unit in self.tops.iter().chain(used).filter_map(|name| self.world.unit(name)) {
@@ -1704,7 +1743,7 @@ impl Reader {
             out.push(Document { path: code.file.clone(), text: titled(&code.text[..end].replace("\"\"\"", "")), prose: true });
         }
         if let Some(path) = self.dist().map(Dist::about) {
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let text = crate::fence::text(&path).unwrap_or_default();
             let body = text.find("\n\n").map_or(text.len(), |at| at + 1);
             let text = format!("{}{}", "\n".repeat(text[..body].matches('\n').count()), titled(&text[body..]));
             out.push(Document { path, text, prose: true });

@@ -1,7 +1,7 @@
 //! Finds what a name stands for, and by which paths code can use it.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use syn::{Attribute, Item};
@@ -192,6 +192,13 @@ impl World {
         let out = Rc::new(out);
         self.names.globs.borrow_mut().insert(at, Some(out.clone()));
         out
+    }
+
+    /// The crates that a crate hands on whole, and that are not here.
+    pub fn lost(&self, krate: usize) -> BTreeSet<String> {
+        let package = self.package(krate);
+        let all = (0..self.get(krate).modules.len()).flat_map(|at| self.globs((krate, at)).iter().filter_map(|(seen, reach)| if let (Seen::All, Target::Outside(path)) = (seen, &reach.target) { path.split("::").next().map(str::to_owned) } else { None }).collect::<Vec<_>>());
+        all.filter(|name| package.asks(name)).collect()
     }
 
     /// What a name means in a module, for those who see at least this much.

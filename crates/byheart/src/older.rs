@@ -176,7 +176,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// What Base64 stands for.
-fn bytes(text: &str) -> Option<Vec<u8>> {
+pub fn bytes(text: &str) -> Option<Vec<u8>> {
     const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let (mut out, mut held, mut bits) = (Vec::new(), 0u32, 0);
     for byte in text.trim_end_matches('=').bytes() {

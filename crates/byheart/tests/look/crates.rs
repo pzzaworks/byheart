@@ -8,14 +8,14 @@ use tempfile::TempDir;
 use super::common::{byheart, write};
 
 /// A project whose crates came from a registry, without any network.
-struct Yard {
+pub struct Yard {
     home: TempDir,
     repo: TempDir,
 }
 
 impl Yard {
     /// `asked` are the dependencies of the project, as its manifest has them.
-    fn new(asked: &str) -> Self {
+    pub fn new(asked: &str) -> Self {
         let yard = Self { home: tempfile::tempdir().unwrap(), repo: tempfile::tempdir().unwrap() };
         yard.file("Cargo.toml", &format!("[package]\nname = \"yard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n{asked}"));
         yard.file("src/main.rs", "fn main() {}\n");
@@ -23,12 +23,12 @@ impl Yard {
         yard
     }
 
-    fn file(&self, path: &str, text: &str) -> PathBuf {
+    pub fn file(&self, path: &str, text: &str) -> PathBuf {
         write(self.repo.path(), path, text)
     }
 
     /// Downloads a crate: `manifest` is what follows its name and version.
-    fn has(&self, name: &str, version: &str, manifest: &str, files: &[(&str, &str)]) -> &Self {
+    pub fn has(&self, name: &str, version: &str, manifest: &str, files: &[(&str, &str)]) -> &Self {
         let dir = format!(".cargo/registry/src/index/{name}-{version}");
         write(self.home.path(), &format!("{dir}/Cargo.toml"), &format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\n\n{manifest}"));
         for (path, text) in files {
@@ -38,7 +38,7 @@ impl Yard {
     }
 
     /// Each is `name version needed needed`.
-    fn lock(&self, crates: &[&str]) -> &Self {
+    pub fn lock(&self, crates: &[&str]) -> &Self {
         let text: String = crates
             .iter()
             .map(|one| {
@@ -53,13 +53,13 @@ impl Yard {
         self
     }
 
-    fn look_in(&self, folder: &str, args: &[&str]) -> (i32, String, String) {
+    pub fn look_in(&self, folder: &str, args: &[&str]) -> (i32, String, String) {
         let out = byheart(self.home.path(), &self.repo.path().join(folder), &[&["look"], args].concat(), "");
         (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
     }
 
     /// The answer to a question that has one.
-    fn look(&self, args: &[&str]) -> String {
+    pub fn look(&self, args: &[&str]) -> String {
         let (code, out, err) = self.look_in("src", args);
         assert_eq!(code, 0, "{out}{err}");
         out
@@ -81,7 +81,7 @@ fn lacks(text: &str, unwanted: &[&str]) {
 }
 
 /// A crate that hands on what another one has, with a bit of everything.
-fn parcel() -> Yard {
+pub fn parcel() -> Yard {
     let yard = Yard::new("[dependencies]\nparcel = { version = \"2\", features = [\"derive\"] }\n");
     yard.lock(&["yard 0.1.0 parcel", "parcel 2.1.0 parcel-core parcel-derive", "parcel-core 2.1.0", "parcel-derive 2.1.0"]);
     let manifest = "[features]\ndefault = [\"std\"]\nstd = [\"parcel-core/std\"]\nderive = [\"dep:parcel-derive\"]\nslow = []\n\n[dependencies]\nparcel-core = { version = \"2\", default-features = false }\nparcel-derive = { version = \"2\", optional = true }\n";

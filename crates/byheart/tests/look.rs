@@ -5,8 +5,17 @@ mod common;
 mod changed;
 #[path = "look/crates.rs"]
 mod crates;
+#[cfg(unix)]
+#[path = "look/fetch.rs"]
+mod fetch;
+#[path = "look/parts.rs"]
+mod parts;
 #[path = "look/python.rs"]
 mod python;
+#[path = "look/tasks.rs"]
+mod tasks;
+#[path = "look/untyped.rs"]
+mod untyped;
 #[path = "look/usage.rs"]
 mod usage;
 
@@ -386,7 +395,7 @@ fn agents_hear_of_it_as_they_start() {
         let answer: Value = serde_json::from_str(&start(&shop, "claude", &json!({ "hook_event_name": event, "cwd": root.join("src/deep") }))).unwrap();
         assert_eq!(answer["hookSpecificOutput"]["hookEventName"], event);
         let said = answer["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
-        assert!(said.starts_with("Installed here: shop 2.1.0. ") && said.lines().count() <= 5 && said.contains("look <package> <names>") && said.contains("a call of its own"), "{said}");
+        assert!(said.starts_with("Installed here: shop 2.1.0. ") && said.lines().count() <= 5 && said.contains("look <package> <names>") && said.contains("found by what it does, in quotes") && said.contains("a call of its own"), "{said}");
     }
     let cursor = start(&shop, "cursor", &json!({ "hook_event_name": "sessionStart", "workspace_roots": [root] }));
     has(&cursor, &["additional_context", "look <package> <names>"]);

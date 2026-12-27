@@ -123,7 +123,7 @@ pub fn docs(world: &World, package: &Package, attrs: &[Attribute]) -> String {
             (_, Some(text)) => text,
             (syn::Expr::Macro(call), _) if call.mac.path.is_ident("include_str") => {
                 let near = world.place(syn::spanned::Spanned::span(&pair.path)).and_then(|(file, _)| Some(file.parent()?.join(call.mac.parse_body::<syn::LitStr>().ok()?.value())));
-                near.and_then(|file| std::fs::read_to_string(file).ok()).unwrap_or_default()
+                near.and_then(|file| crate::fence::text(file).ok()).unwrap_or_default()
             }
             _ => continue,
         };
