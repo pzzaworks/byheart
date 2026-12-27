@@ -19,6 +19,7 @@ use crate::library::{Found, Library, Role, Space, declares, distinct};
 use crate::older;
 use crate::origin::holds;
 use crate::own::above;
+use crate::python;
 use crate::rust;
 use crate::show::{Measure, SENTENCE, about, beside, body, defines, lines};
 use crate::usage::Usage;
@@ -70,28 +71,39 @@ pub fn has_packages(folder: &Path) -> bool {
     dirs.iter().any(|dir| lists(dir, None)) && dirs.iter().any(|dir| dir.join("node_modules").is_dir())
 }
 
-/// The command. It looks for an npm package and for a crate of this name.
+/// The command. It looks for an npm package, a crate and a Python package of
+/// this name.
 pub fn look(folder: &Path, asked: &str, wanted: &[String]) -> anyhow::Result<ExitCode> {
-    let (npm, crates) = (asked.strip_prefix("npm:"), asked.strip_prefix("crate:"));
-    let path = npm.or(crates).unwrap_or(asked).trim_end_matches('/');
+    let (npm, crates, py) = (asked.strip_prefix("npm:"), asked.strip_prefix("crate:"), asked.strip_prefix("py:"));
+    let path = npm.or(crates).or(py).unwrap_or(asked).trim_end_matches('/');
     let name = package(path).filter(|name| plain(name) && !name.contains(".."));
-    let top = name.filter(|_| crates.is_none()).and_then(|name| homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()));
+    let top = name.filter(|_| crates.is_none() && py.is_none()).and_then(|name| homes(folder).into_iter().find(|home| home.join("node_modules").join(name).is_dir()));
     let mut note = String::new();
+    if npm.is_none() && crates.is_none() {
+        let ours = name.zip(top.as_ref()).map(|(name, top)| [top.clone()].into_iter().chain(above(folder, "package.json")).any(|dir| lists(&dir, Some(name))));
+        match python::choose(folder, path, ours, || if py.is_none() { rust::asks(folder, path) } else { None })? {
+            python::Turn::Ours(reader, note) => return Ok(reader.look(wanted, &note)),
+            python::Turn::Theirs(also) => note = also,
+        }
+    }
     if let (Some(name), Some(top)) = (name, &top) {
         // Of two with this name, the one that the project asks for itself is
         // meant. The other may only have come along.
         let ours = [top.clone()].into_iter().chain(above(folder, "package.json")).any(|dir| lists(&dir, Some(name)));
         match (ours, if npm.is_none() { rust::asks(folder, path) } else { None }) {
-            (_, None) => return look_at(folder, top, name, path, wanted, ""),
-            (true, Some(false)) => return look_at(folder, top, name, path, wanted, &format!("There is a crate of this name here, too: byheart look crate:{path}\n")),
-            (false, Some(true)) => note = format!("There is an npm package of this name here, too: byheart look npm:{path}\n"),
+            (_, None) => return look_at(folder, top, name, path, wanted, &note),
+            (true, Some(false)) => return look_at(folder, top, name, path, wanted, &(note + &format!("There is a crate of this name here, too: byheart look crate:{path}\n"))),
+            (false, Some(true)) => note.push_str(&format!("There is an npm package of this name here, too: byheart look npm:{path}\n")),
             _ => bail!("{path} is an npm package and a crate here. Ask for one of them: byheart look npm:{path}, or byheart look crate:{path}"),
         }
     }
-    match if npm.is_some() { rust::Found::No(BTreeSet::new()) } else { rust::open(folder, path)? } {
+    match if npm.is_some() || py.is_some() { rust::Found::No(BTreeSet::new()) } else { rust::open(folder, path)? } {
         rust::Found::Here(reader) => Ok(reader.look(wanted, &note)),
         rust::Found::Away(which) => bail!("{which} is locked but not downloaded, so there is nothing to read. `cargo fetch` gets it"),
-        rust::Found::No(known) => {
+        rust::Found::No(mut known) => {
+            if npm.is_none() && crates.is_none() {
+                known.extend(python::names(folder, path)?);
+            }
             let Some(name) = name else { bail!("`{path}` is not the name of an installed package") };
             let close = near(&known, name);
             bail!("{name} is not installed in {}{}", folder.display(), if close.is_empty() { String::new() } else { format!(". Close: {}", close.join(", ")) })
@@ -1196,9 +1208,9 @@ fn named(title: &str, all: BTreeMap<String, String>) -> String {
 
 /// What an agent hears as its session starts, in a project with packages.
 pub fn announcement(folder: &Path) -> Option<String> {
-    let (packages, crates) = (has_packages(folder), rust::versions(folder));
-    let crates_too = !crates.is_empty();
-    if !packages && !crates_too {
+    let (packages, crates, python) = (has_packages(folder), rust::versions(folder), python::versions(folder));
+    let (crates_too, python_too) = (!crates.is_empty(), !python.is_empty());
+    if !packages && !crates_too && !python_too {
         return None;
     }
     // An agent can only run what its shell finds.
@@ -1219,11 +1231,23 @@ pub fn announcement(folder: &Path) -> Option<String> {
             if packages { ", too" } else { "" }
         ));
     }
+    if python_too {
+        out.push_str(&named("Python packages here", python));
+        out.push_str(&format!(
+            "Before you use an installed Python package, run `{program} look <package> <names>`{}. It prints what the installed version declares for all of them at once: the path to import, signature, what each parameter does, fields and methods, how to make one, what is deprecated, and an example from its docs.\n\
+             Ask for everything you need in one call, methods and modules too: `{program} look httpx AsyncClient.post Timeout`. Without names it lists what is public.\n",
+            if packages || crates_too { ", too" } else { "" }
+        ));
+    }
     out.push_str("Give it a call of its own, and another package another call at the same time. One answer fills nearly all that you are shown of a result, so with a second command on the same line you would have to read it from a file.\n");
-    out.push_str(match (packages, crates_too) {
-        (true, false) => "It takes the place of searching node_modules and reading .d.ts files.",
-        (false, _) => "It takes the place of searching ~/.cargo and reading the source of crates.",
-        (true, true) => "It takes the place of searching node_modules and ~/.cargo, and of reading .d.ts files and the source of crates.",
+    out.push_str(match (packages, crates_too, python_too) {
+        (true, false, false) => "It takes the place of searching node_modules and reading .d.ts files.",
+        (false, true, false) => "It takes the place of searching ~/.cargo and reading the source of crates.",
+        (true, true, false) => "It takes the place of searching node_modules and ~/.cargo, and of reading .d.ts files and the source of crates.",
+        (false, false, _) => "It takes the place of searching site-packages and reading the source of packages.",
+        (true, false, true) => "It takes the place of searching node_modules and site-packages, and of reading .d.ts files and the source of packages.",
+        (false, true, true) => "It takes the place of searching ~/.cargo and site-packages, and of reading the source of crates and packages.",
+        (true, true, true) => "It takes the place of searching node_modules, ~/.cargo and site-packages, and of reading .d.ts files and the source of crates and packages.",
     });
     Some(out)
 }

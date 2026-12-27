@@ -9,11 +9,11 @@
   <a href="https://crates.io/crates/byheart"><img src="https://img.shields.io/crates/d/byheart.svg" alt="Crates.io downloads" /></a>
   <a href="https://byheart.pzza.works"><img src="https://img.shields.io/badge/site-byheart.pzza.works-1e1e1e" alt="Website" /></a>
   <a href="https://byheart.pzza.works/guide"><img src="https://img.shields.io/badge/docs-guide-1e1e1e" alt="Guide" /></a>
-  <img src="https://img.shields.io/badge/rust-1.90%2B-b7410e?logo=rust&logoColor=white" alt="Rust 1.90 or newer" />
+  <img src="https://img.shields.io/badge/rust-1.98%2B-b7410e?logo=rust&logoColor=white" alt="Rust 1.98 or newer" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
-Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package or Rust crate in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
+Byheart is a Rust command line tool that gives a coding agent the real API of an installed npm package, Rust crate or Python package in one answer, and then checks what the agent wrote against it. It works with Claude Code, Codex, OpenCode and 14 more agents.
 
 ```text
 $ byheart look bullmq Worker.close RateLimiterOptions
@@ -33,7 +33,7 @@ export interface RateLimiterOptions {
 }
 ```
 
-Real output, shortened: the code of `close` follows. An agent asks for thirty names at once and gets the import path, the signature, every option with what it does, what is deprecated, the types behind them, short code and the guides that came with the package. All of it is from the version on your disk, so it works for your internal packages and for one released this morning. Rust crates get the same answer: see [Rust crates](#rust-crates).
+Real output, shortened: the code of `close` follows. An agent asks for thirty names at once and gets the import path, the signature, every option with what it does, what is deprecated, the types behind them, short code and the guides that came with the package. All of it is from the version on your disk, so it works for your internal packages and for one released this morning. Rust crates and Python packages get the same answer: see [Rust crates](#rust-crates) and [Python packages](#python-packages).
 
 What it wrote anyway from memory is checked:
 
@@ -96,6 +96,7 @@ The transcript knows the difference: it holds everything the agent read before i
 
 - **One answer for a package.** `byheart look <package> <names>` follows re-exports, inherited options and generics, and prints what the names need to be used. A wrong name gets the closest real ones.
 - **Reads Rust crates, too.** `byheart look <crate> <names>` gives the path for `use`, the methods, how a value is made, and the features a name needs. See [Rust crates](#rust-crates).
+- **And Python packages.** `byheart look <package> <names>` gives the import line, the signature, inherited methods, and the extras a name needs. No Python is started. See [Python packages](#python-packages).
 - **Shows how your project uses it.** The answer has the calls that are already in your code, each with its place, so the next one looks like yours.
 - **Tells what an upgrade changes.** `byheart changed <package>` compares the old and the new version for the names that your code uses, and an agent hears it right after it installed a new major version. See [After an upgrade](#after-an-upgrade).
 - **Says where an option goes.** `RateLimiterOptions` alone does not tell you that it is the `limiter` of a worker. The answer does, down to the call that takes it.
@@ -108,7 +109,7 @@ The transcript knows the difference: it holds everything the agent read before i
 - **Knows what is out of date.** `z.string().email()` still works in Zod 4, and Zod itself says to use `z.email()`. When an agent writes such a thing from memory, it hears what the package says instead.
 - **Shows what nobody ran.** Claims that cannot be confirmed are split by whether a test or a program ran after they were written, so you know where to look first. Methods that no installed package names are only counted: most of them belong to the language.
 - **Blames line by line.** `byheart blame` shows a file with the origin of every claim beside its line.
-- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on.
+- **Speaks up at the right moment.** After `byheart init`, an agent hears about a wrong import right after it writes it, with the path that does export the name. In Rust that goes for every path into a crate, such as `rand::thread_rng()`, and for a feature that is not on. In Python it goes for every `from package.module import name`.
 - **Gates the agent.** As a stop hook, it sends the agent back once when something it remembered is not in the installed code, or is deprecated there.
 - **Covers the whole job.** In Claude Code, what subagents wrote is checked too. Each one hears about its own mistakes before it ends, and what it had not read itself counts as by heart.
 - **Opens links, if you ask.** With `--links`, web addresses written from memory are opened. You hear which ones lead nowhere, and what the others are titled.
@@ -130,7 +131,7 @@ brew install pzzaworks/tap/byheart
 
 Homebrew may ask once whether to trust this formula, since it comes from us and not from Homebrew itself.
 
-Or with Rust 1.90 or newer:
+Or with Rust 1.98 or newer:
 
 ```bash
 cargo install byheart
@@ -154,6 +155,7 @@ Ask for a package yourself, too:
 byheart look zod                  # everything it exports, by import path
 byheart look zod ZodError z.email # these names, with all that they need
 byheart look clap Parser Arg      # a Rust crate, in the version of Cargo.lock
+byheart look httpx Client.get     # a Python package, from the environment of the project
 ```
 
 Or look back, in the project your agent just worked in:
@@ -177,7 +179,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 | Command | What it does |
 | --- | --- |
-| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. If a package and a crate share a name, `npm:name` or `crate:name` picks one |
+| `byheart look <package> [names]` | Prints what the installed npm package declares for these names, or lists its exports. Members count too: `Queue.add`. An import path such as `msw/node` works as the package. A Rust crate works the same: `byheart look tokio Runtime::block_on`, or `tokio::sync` for a module. So does a Python package: `byheart look httpx AsyncClient.post`, or `rich.console` for a module. If two of them share a name, `npm:name`, `crate:name` or `py:name` picks one |
 | `byheart changed <package>` | Compares the installed version with the one before, for the names that this project uses. `--from 1.4.0` names the older one. Exits with 1 when something changed, 2 when the two cannot be compared |
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
@@ -219,6 +221,52 @@ Real output, shortened. The answer is read from the source on your disk. Nothing
 - **How to make one.** Constructors, builders, `Default`, the functions that return it, and the traits it has.
 
 Functions that stand in the call of a macro are read, too. Build scripts and procedural macros are not run. If one of these may have written a name, the answer says which, and not that the name does not exist. The same goes for a method that comes with a trait of the standard library, such as `map` on an iterator. A crate that is locked but not downloaded cannot be read; `cargo fetch` gets it.
+
+### Python packages
+
+```text
+$ byheart look httpx Client.build_request Limits http2
+httpx 0.29.0  (guides: httpx-0.29.0.dist-info/METADATA)
+
+## Client.build_request  from httpx import Client
+httpx/_client.py:340
+// it has this from BaseClient
+// Build and return a request instance. The `params`, `headers` and `cookies` arguments are merged with any values set on the client. ...
+def build_request(
+  self,
+  method: str,
+  url: URL | str,
+  *,
+  content: RequestContent | None = None,
+  ...
+) -> Request
+
+## Limits  from httpx import Limits
+httpx/_config.py:159
+// goes into: Client(limits=); AsyncClient(limits=)
+// Configuration for limits to various client behaviors
+class Limits:
+  def __init__(
+    self,
+    *,
+    max_connections: int | None = None, // The maximum number of concurrent connections that may be established
+    max_keepalive_connections: int | None = None, // Allow the connection pool to maintain keep-alive connections below this point. Should be less than or equal to `max_connections`
+    keepalive_expiry: float | None = 5.0, // Time limit on idle keep-alive connections in seconds
+  ) -> None
+
+## http2: an extra, off here, since h2 is not installed. Turn it on with: uv add "httpx[http2]"
+```
+
+Real output, shortened. The answer is read from the files of the environment. No Python and no package manager is started, and nothing is fetched.
+
+- **The installed version.** The environment is `.venv` or `venv` in the folder or above it, or the one that `VIRTUAL_ENV`, `CONDA_PREFIX` or `UV_PROJECT_ENVIRONMENT` names. Editable installs and packages that share a namespace are found.
+- **Both names.** `beautifulsoup4` and `bs4` are the same package, and the answer says what to write in code.
+- **The import line.** It follows `__init__.py`, `from .x import *`, `__all__` and tables of lazy imports, and gives the shortest public path.
+- **Types.** Stubs go before the code, from the package itself or from one such as `pandas-stubs`. Docstrings come from the code where the stub has none.
+- **Classes as they are.** Methods from base classes count, also from other packages. Dataclasses, attrs and pydantic models, enums and `TypedDict` are shown with their fields.
+- **Extras.** If a name needs an extra that is not installed, the answer gives the line that adds it.
+
+Python can make names while it runs, with `setattr`, `__getattr__`, a metaclass or a compiled module without stubs. If one of these may have made a name, the answer says which, and not that the name does not exist. A virtual environment that a tool keeps outside of the project is only found when it is active.
 
 ### After an upgrade
 
@@ -298,7 +346,7 @@ With [Unsaid](https://github.com/pzzaworks/unsaid), the comment also lists what 
 
 `byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. Your other hooks stay as they are, and running it again changes nothing.
 
-From then on, a session in a project with npm packages or a `Cargo.toml` starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
+From then on, a session in a project with npm packages, a `Cargo.toml` or installed Python packages starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
 
 An agent that imports a name from the wrong path reads this right after the edit:
 
@@ -375,7 +423,7 @@ The audit was measured on its own. In 16 sessions of another job, Opus 5.6 wrote
 
 Use Byheart when an agent writes against internal packages or libraries that change quickly, when you review code you did not watch being written, or as a gate that stops an agent from finishing on an import that does not exist.
 
-`look` reads npm packages with type declarations. Of a package without them it only says where a name stands in the code. It also reads the source of Rust crates; other languages are not covered. Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
+`look` reads npm packages with type declarations. Of a package without them it only says where a name stands in the code. It also reads the source of Rust crates, and the stubs or the source of Python packages; other languages are not covered. `byheart changed` compares npm packages and Rust crates, not Python packages. Run it where the packages are installed, or there is nothing to check against. Calls are checked in JavaScript and TypeScript, where `tsc` 5 or newer is installed. Deprecated names need `node` and TypeScript 5, 6 or 7, tried with 5.8 to 7.1. Holding means the name exists, not that it does what the agent believes. A name from a package without type declarations is reported as not confirmed, never as wrong.
 
 ## Documentation
 

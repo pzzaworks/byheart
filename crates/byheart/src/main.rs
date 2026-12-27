@@ -19,6 +19,7 @@ mod older;
 mod origin;
 mod own;
 mod paths;
+mod python;
 mod report;
 mod rust;
 mod show;
@@ -98,10 +99,10 @@ enum Command {
         #[command(flatten)]
         which: Which,
     },
-    /// Show what an installed npm package or a crate of the project declares, in one answer.
+    /// Show what an installed npm package, a crate or a Python package of the project declares, in one answer.
     #[command(after_help = "Exit code: 0 when a name was found or none was asked, 1 when none was found, 2 when the package cannot be read.")]
     Look {
-        /// A package or a crate, or an import path such as `msw/node` or `tokio::sync`. `npm:name` and `crate:name` say which of two is meant.
+        /// A package or a crate, or an import path such as `msw/node`, `tokio::sync` or `rich.console`. `npm:name`, `crate:name` and `py:name` say which one is meant.
         package: String,
         /// Exports, their members as in `Queue.add` or `Runtime::block_on`, options, and types. Without any, the exports are listed.
         names: Vec<String>,

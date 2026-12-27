@@ -29,7 +29,7 @@ pub fn owns(repo: &Path, language: Language, name: &str, file: &str) -> bool {
             !above(repo, file).any(|dir| dir.join("node_modules").join(package).is_dir()) && above(repo, file).any(|dir| script(&dir, name))
         }
         Language::Python => above(repo, file).flat_map(|dir| [dir.join("src"), dir]).any(|dir| {
-            let here = dir.join(name);
+            let here = dir.join(name.split('.').next().unwrap_or(name));
             // A folder of data that is called like a package is none.
             let mut inside = std::fs::read_dir(&here).into_iter().flatten().filter_map(Result::ok).map(|entry| entry.path());
             here.with_extension("py").is_file() || inside.any(|path| path.extension().is_some_and(|end| end == "py") || path.join("__init__.py").is_file())

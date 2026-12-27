@@ -139,7 +139,7 @@ impl<'a> Now<'a> {
 pub fn sure(item: &Traced) -> bool {
     match language(&item.file) {
         Some(Language::Script) => matches!(item.claim.class, Class::Symbol | Class::Entry),
-        Some(Language::Rust) => item.claim.class == Class::Symbol,
+        Some(Language::Rust | Language::Python) => item.claim.class == Class::Symbol,
         _ => false,
     }
 }

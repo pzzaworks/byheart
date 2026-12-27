@@ -95,7 +95,7 @@ static LOADED: LazyLock<Regex> = LazyLock::new(|| {
     regex(r#"(?:\{([^{}]*)\}\s*=\s*(?:await\s+)?)?\b(?:import\s*\(?|require\s*\()\s*["']([^"'\s]+)["']"#)
 });
 static PYTHON_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    regex(r"(?m)^[ \t]*(?:from[ \t]+([A-Za-z_]\w*)[\w.]*[ \t]+import[ \t]+(?:\(([^)]*)\)|((?:[^\n(;\\]|\\\r?\n)+))|import[ \t]+([^\n;]+))")
+    regex(r"(?m)^[ \t]*(?:from[ \t]+([A-Za-z_][\w.]*)[ \t]+import[ \t]+(?:\(([^)]*)\)|((?:[^\n(;\\]|\\\r?\n)+))|import[ \t]+([^\n;]+))")
 });
 static GO_IMPORT: LazyLock<Regex> = LazyLock::new(|| regex(r#"(?m)^\s*(?:import\s+)?(?:\w+\s+)?"([\w-]+\.[\w.-]+/[\w./-]+)"\s*$"#));
 static MANIFEST: LazyLock<Regex> = LazyLock::new(|| {
@@ -305,8 +305,9 @@ fn python(plain: &Plain, out: &mut Found) {
                 out.push((Claim::new(Class::Package, name.as_str()), at + name.start()));
             }
         }
-        let Some(name) = hit.get(1).filter(|name| foreign(name.as_str())) else { continue };
-        out.push((Claim::new(Class::Package, name.as_str()), name.start()));
+        let Some(name) = hit.get(1) else { continue };
+        let Some(first) = name.as_str().split('.').next().filter(|first| foreign(first)) else { continue };
+        out.push((Claim::new(Class::Package, first), name.start()));
         for (item, at) in hit.get(2).or_else(|| hit.get(3)).iter().flat_map(|list| items(list.as_str(), list.start())) {
             if let Some(symbol) = WORD.find(item) {
                 out.push((Claim::of(Class::Symbol, symbol.as_str(), name.as_str()), at + symbol.start()));
@@ -465,10 +466,10 @@ mod tests {
 
     #[test]
     fn python_imports_end_with_their_line() {
-        let code = "from fastapi import FastAPI\nfrom pydantic import BaseModel, Field  # why\nimport heapq, httpx as h, yaml\nfrom rich import (\n    box,\n    print as p,\n)\nfrom a import b, \\\n    c\n\"\"\"\nimport nothing\n\"\"\"\nfrom . import own\n";
+        let code = "from fastapi import FastAPI\nfrom pydantic import BaseModel, Field  # why\nfrom rich.table import Table\nimport heapq, httpx as h, yaml\nfrom rich import (\n    box,\n    print as p,\n)\nfrom a import b, \\\n    c\n\"\"\"\nimport nothing\n\"\"\"\nfrom . import own\n";
         assert_eq!(
             read("a.py", code),
-            ["Package a", "Package fastapi", "Package httpx", "Package pydantic", "Package rich", "Package yaml", "Symbol pydantic:BaseModel", "Symbol fastapi:FastAPI", "Symbol pydantic:Field", "Symbol a:b", "Symbol rich:box", "Symbol a:c", "Symbol rich:print"]
+            ["Package a", "Package fastapi", "Package httpx", "Package pydantic", "Package rich", "Package yaml", "Symbol pydantic:BaseModel", "Symbol fastapi:FastAPI", "Symbol pydantic:Field", "Symbol rich.table:Table", "Symbol a:b", "Symbol rich:box", "Symbol a:c", "Symbol rich:print"]
         );
     }
 

@@ -16,6 +16,7 @@ use crate::claim::{Class, Language, claims, language, package};
 use crate::exports::{Entry, entries, entry, exporters, for_one_runtime, left_out, names, near, plain};
 use crate::origin::{Traced, declared, holds};
 use crate::own::above;
+use crate::python::paths as python;
 use crate::rust::paths::{End, Paths, paths};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +35,8 @@ const MAX_FILES: usize = 4000;
 
 /// A crate that was looked for, if it can be read.
 type Known = Option<Rc<Paths>>;
+/// The same for a Python package.
+type Module = Option<Rc<python::Paths>>;
 
 pub struct Installed {
     repo: PathBuf,
@@ -43,11 +46,13 @@ pub struct Installed {
     listed: HashMap<(PathBuf, String), Option<BTreeSet<String>>>,
     /// The crates that code in a folder names.
     crates: RefCell<HashMap<(PathBuf, String), Known>>,
+    /// The Python packages that code in a folder imports.
+    modules: RefCell<HashMap<(PathBuf, String), Module>>,
 }
 
 impl Installed {
     pub fn new(repo: &Path) -> Self {
-        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new(), crates: RefCell::default() }
+        Self { repo: repo.to_path_buf(), locks: RefCell::default(), text: HashMap::new(), listed: HashMap::new(), crates: RefCell::default(), modules: RefCell::default() }
     }
 
     /// The verdict on one claim, seen from the file that makes it.
@@ -92,7 +97,19 @@ impl Installed {
                 if language == Language::Rust {
                     return self.path(item, of);
                 }
-                let name = if language == Language::Script { package(of).unwrap_or(of) } else { of };
+                if language == Language::Python && let Some(modules) = self.modules(item, of) {
+                    return match modules.end(of, &claim.text) {
+                        python::End::Open => Verdict::Holds(of.to_owned()),
+                        // Who writes it below `try` or `if` knows that it may not be there.
+                        python::End::Closed(why) if !std::fs::read_to_string(self.repo.join(&item.file)).is_ok_and(|code| guarded(&code, of)) => Verdict::Missing(why),
+                        _ => Verdict::Open,
+                    };
+                }
+                let name = match language {
+                    Language::Script => package(of).unwrap_or(of),
+                    Language::Python => of.split('.').next().unwrap_or(of),
+                    _ => of,
+                };
                 let dirs = self.dirs(language, name, &item.file);
                 if language != Language::Script {
                     return match self.name_in(&claim.text, &dirs) {
@@ -161,6 +178,13 @@ impl Installed {
         Some((krate, parts.map(str::to_owned).chain([item.claim.text.clone()]).collect()))
     }
 
+    /// The installed package that a Python path starts in.
+    fn modules(&self, item: &Traced, of: &str) -> Option<Rc<python::Paths>> {
+        let folder = self.repo.join(&item.file).parent()?.to_path_buf();
+        let first = of.split('.').next()?.to_owned();
+        self.modules.borrow_mut().entry((folder, first)).or_insert_with_key(|(folder, first)| python::paths(folder, first).map(Rc::new)).clone()
+    }
+
     /// Whether a package that this file imports mentions the name.
     pub fn has(&mut self, name: &str, file: &str, code: &str) -> bool {
         let Some(language) = language(file) else { return false };
@@ -175,6 +199,9 @@ impl Installed {
             let (krate, path) = self.route(item, of)?;
             let End::Closed { at, .. } = krate.end(&path) else { return None };
             return krate.hint(of.split("::").next()?, &path, at).or_else(|| mention(&krate.dir(), &path[at]).map(|line| format!("Its changelog says: {line}")));
+        }
+        if let (Class::Symbol, Some(of), Some(Language::Python)) = (item.claim.class, item.claim.of.as_deref(), language(&item.file)) {
+            return self.modules(item, of)?.hint(of, &item.claim.text);
         }
         let of = item.claim.of.as_deref().filter(|_| matches!(item.claim.class, Class::Symbol | Class::Entry) && language(&item.file) == Some(Language::Script))?;
         let name = package(of).unwrap_or(of);
@@ -344,6 +371,21 @@ fn fits(range: &str, version: &str, npm: bool) -> Option<bool> {
     Some(any)
 }
 
+/// Whether an import from this module stands in a block that may not run.
+fn guarded(code: &str, module: &str) -> bool {
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let lines: Vec<&str> = code.lines().collect();
+    let starts = format!("from {module} ");
+    lines.iter().enumerate().filter(|(_, line)| line.trim_start().starts_with(&starts)).any(|(at, line)| {
+        let mut depth = indent(line);
+        lines[..at].iter().rev().filter(|line| !line.trim().is_empty()).any(|line| {
+            let outer = indent(line) < depth;
+            depth = depth.min(indent(line));
+            outer && ["try", "except", "if ", "elif ", "else", "with "].iter().any(|word| line.trim_start().starts_with(word))
+        })
+    })
+}
+
 /// A Python module among the installed ones: a folder, a file, a compiled
 /// library, or a project that is linked from its own folder.
 fn module(site: &Path, name: &str) -> Option<Option<PathBuf>> {
@@ -467,7 +509,7 @@ mod tests {
         assert!(["rich", "ujson", "near"].into_iter().all(|name| matches!(package(name), Verdict::Holds(_))));
         assert_eq!([package("far"), package("pydantik")], [Verdict::Open, Verdict::Missing("not installed".into())]);
         let mut symbol = |name: &str| installed.check(&item(Class::Symbol, name, Some("rich"), "a.py"));
-        assert_eq!([symbol("box"), symbol("boxes")], [Verdict::Open, Verdict::Missing("not in rich".into())]);
+        assert_eq!([symbol("box"), symbol("boxes")], [Verdict::Holds("rich".into()), Verdict::Missing("rich has no `boxes`".into())]);
     }
 
     #[test]

@@ -109,7 +109,7 @@ pub struct Usage {
 /// The files of the project in one language, without what is ignored.
 fn own(root: &Path, wanted: Language) -> Vec<(PathBuf, String)> {
     let all = Mutex::new(Vec::new());
-    let walk = WalkBuilder::new(root).filter_entry(|entry| entry.file_name() != "node_modules" && entry.file_name() != "target").build_parallel();
+    let walk = WalkBuilder::new(root).filter_entry(|entry| !["node_modules", "target", "site-packages"].iter().any(|name| entry.file_name() == *name) && !entry.path().join("pyvenv.cfg").is_file()).build_parallel();
     walk.run(|| {
         Box::new(|entry| {
             let Ok(entry) = entry else { return WalkState::Continue };
@@ -162,7 +162,7 @@ impl File {
 
     /// The names that this file has from the package.
     fn import(&mut self, language: Language, called: &str) {
-        let ours = |path: &str| if language == Language::Script { package(path) == Some(called) } else { path.split("::").next() == Some(called) };
+        let ours = |path: &str| if language == Language::Script { package(path) == Some(called) } else { path.split([':', '.']).next() == Some(called) };
         for (claim, at) in found(&self.path, &self.code) {
             match claim.class {
                 Class::Package if claim.text == called => {

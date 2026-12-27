@@ -5,6 +5,8 @@ mod common;
 mod changed;
 #[path = "look/crates.rs"]
 mod crates;
+#[path = "look/python.rs"]
+mod python;
 #[path = "look/usage.rs"]
 mod usage;
 
