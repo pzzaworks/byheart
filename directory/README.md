@@ -18,7 +18,7 @@ It holds one skill and no hooks. The skill tells the agent how to use `byheart l
 
 ## What it reads and keeps
 
-It reads the packages on your disk and the files of the project you work in. The plugin does not read your conversations or the logs of your sessions. Everything it runs stays on your machine: it uses no network, and there is no telemetry. Nothing in a package is run.
+It reads the packages on your disk and the files of the project you work in. The plugin does not read your conversations or the logs of your sessions. The commands in the skill use no network, and there is no telemetry. For a package that is not installed, the answer of the program names an option, `--fetch`, which downloads it from npm, crates.io or PyPI when it is given.  Nothing in a package is run.
 
 ## Try it
 
