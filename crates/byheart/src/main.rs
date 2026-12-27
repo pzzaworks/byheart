@@ -177,6 +177,9 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let mut payload = String::new();
     if matches!(cli.command, Command::Hook { .. } | Command::Nudge { .. } | Command::Gate) {
         std::io::stdin().read_to_string(&mut payload)?;
+        if setup::is_second("byheart") {
+            return Ok(ExitCode::SUCCESS);
+        }
     }
     if let Command::Hook { agent } = &cli.command {
         agent_sessions::hook::capture(agent, &payload, &agent_sessions::hook::root())?;

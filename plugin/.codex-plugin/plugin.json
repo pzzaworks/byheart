@@ -1,0 +1,38 @@
+{
+  "name": "byheart",
+  "version": "0.5.3",
+  "description": "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them.",
+  "author": {
+    "name": "Pzzaworks",
+    "url": "https://pzza.works"
+  },
+  "homepage": "https://byheart.pzza.works",
+  "repository": "https://github.com/pzzaworks/byheart",
+  "license": "MIT",
+  "keywords": [
+    "dependencies",
+    "api",
+    "types",
+    "hallucination",
+    "hooks"
+  ],
+  "skills": "./skills/",
+  "hooks": "./hooks/codex.json",
+  "interface": {
+    "displayName": "Byheart",
+    "shortDescription": "The real API of your packages",
+    "longDescription": "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them.",
+    "developerName": "Pzzaworks",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read"
+    ],
+    "websiteURL": "https://byheart.pzza.works",
+    "defaultPrompt": [
+      "Which options does this package take in the version we have?",
+      "Check the imports you wrote against the installed packages."
+    ],
+    "composerIcon": "./assets/icon.png",
+    "logo": "./assets/icon.png"
+  }
+}

@@ -179,6 +179,25 @@ heart, not exported by hono/co | import { getConnInfo } from "hono/conninfo";
 heart, in hono/http-exception  | import { HTTPException } from "hono/http-exception";
 ```
 
+## As a plugin
+
+Instead of `byheart init`, you can add Byheart as a plugin. For Claude Code and Codex, [install](#installation) the program first, since the plugin runs it.
+
+```bash
+# Claude Code
+claude plugin marketplace add pzzaworks/byheart
+claude plugin install byheart@byheart
+
+# Codex, then trust the hooks once under /hooks
+codex plugin marketplace add pzzaworks/byheart
+codex plugin add byheart@byheart
+
+# OpenCode, which gets the program by itself
+opencode plugin add byheart-cli
+```
+
+The plugin has the same hooks as `init`, and a skill that tells the agent when to ask `byheart`. Where both are set up, only the hooks of `init` answer, so nothing is told twice. [`plugin`](plugin) holds all of it.
+
 ## Commands
 
 | Command | What it does |

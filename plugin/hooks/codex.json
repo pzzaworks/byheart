@@ -1,0 +1,43 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "command -v byheart >/dev/null || echo 'The Byheart plugin is on, but the program it runs is not installed. Tell the user once, and point to https://byheart.pzza.works/guide#install.'"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v byheart >/dev/null; then BYHEART_PLUGIN=codex byheart nudge --agent codex; fi"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v byheart >/dev/null; then BYHEART_PLUGIN=codex byheart nudge --agent codex; fi"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if command -v byheart >/dev/null; then BYHEART_PLUGIN=codex byheart gate; fi"
+          }
+        ]
+      }
+    ]
+  }
+}

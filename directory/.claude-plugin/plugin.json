@@ -1,0 +1,32 @@
+{
+  "name": "byheart",
+  "version": "0.5.3",
+  "description": "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them.",
+  "author": {
+    "name": "Pzzaworks",
+    "url": "https://pzza.works"
+  },
+  "homepage": "https://byheart.pzza.works",
+  "repository": "https://github.com/pzzaworks/byheart",
+  "license": "MIT",
+  "keywords": [
+    "dependencies",
+    "api",
+    "types",
+    "hallucination",
+    "hooks"
+  ],
+  "displayName": "Byheart",
+  "icon": "./assets/icon.png",
+  "network": {
+    "hosts": [
+      "registry.npmjs.org",
+      "index.crates.io",
+      "static.crates.io",
+      "pypi.org",
+      "files.pythonhosted.org"
+    ]
+  },
+  "documentationUrl": "https://byheart.pzza.works/guide",
+  "supportUrl": "https://github.com/pzzaworks/byheart/issues"
+}

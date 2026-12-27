@@ -1,0 +1,17 @@
+{
+  "name": "byheart",
+  "owner": {
+    "name": "Pzzaworks",
+    "url": "https://pzza.works"
+  },
+  "description": "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them.",
+  "plugins": [
+    {
+      "name": "byheart",
+      "source": "./plugin",
+      "description": "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them.",
+      "category": "development",
+      "homepage": "https://byheart.pzza.works"
+    }
+  ]
+}
