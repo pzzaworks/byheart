@@ -181,7 +181,7 @@ heart, in hono/http-exception  | import { HTTPException } from "hono/http-except
 
 ## As a plugin
 
-Instead of `byheart init`, you can add Byheart as a plugin. For Claude Code and Codex, [install](#installation) the program first, since the plugin runs it.
+With Byheart from Homebrew, npm or Cargo you need no marketplace: `byheart init` gives every agent on your machine the hooks and the skill. If you would rather have it as a plugin, [install](#installation) the program for Claude Code and Codex first, since the plugin runs it.
 
 ```bash
 # Claude Code
@@ -196,7 +196,7 @@ codex plugin add byheart@byheart
 opencode plugin add byheart-cli
 ```
 
-The plugin has the same hooks as `init`, and a skill that tells the agent when to ask `byheart`. Where both are set up, only the hooks of `init` answer, so nothing is told twice. [`plugin`](plugin) holds all of it.
+A plugin has the same hooks and the same skill as `init`. Where both are set up, only the hooks of `init` answer, so nothing is told twice. [`plugins`](plugins) has a folder for each agent.
 
 ## Commands
 
@@ -207,7 +207,7 @@ The plugin has the same hooks as `init`, and a skill that tells the agent when t
 | `byheart audit` | Counts the claims of the newest conversation that made any, with its subagents, by origin, and lists what does not hold. `--session 3f2a` picks one, `--all` takes every session, `--json` prints JSON, `--markdown` a comment for a pull request, `--links` opens the addresses written by heart |
 | `byheart blame <file>` | Shows a file with the origin of every claim beside its line |
 | `byheart check` | Exits with 1 when an import or something written by heart is not in the installed code, or a call does not fit it. See [exit codes](#exit-codes) |
-| `byheart init` | Adds the hooks to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
+| `byheart init` | Adds the hooks and the skill to the agents on this machine. `--agent claude,codex` picks some, `--remove` takes them out again |
 | `byheart nudge --agent <name>` | The hook that speaks as a session starts, after each edit and after an install |
 | `byheart gate` | The same check as a stop hook, for an agent and its subagents |
 | `byheart hook --agent <name>` | Records a tool call, for agents without a readable log |
@@ -490,7 +490,7 @@ With [Unsaid](https://github.com/pzzaworks/unsaid), the comment also lists what 
 
 ### Set up your agents
 
-`byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. Your other hooks stay as they are, and running it again changes nothing.
+`byheart init` finds Claude Code, Codex, OpenCode, Gemini, Qwen, Droid, CodeBuddy, Cursor and Copilot, and adds its hooks to their own settings. It also adds a skill that tells them when to ask. Your other hooks stay as they are, and running it again changes nothing.
 
 From then on, a session in a project with npm packages, a `Cargo.toml`, a `go.mod` or installed Python packages starts with their versions and with how to use `byheart look`. If you ran `init` with an earlier version, run it again.
 

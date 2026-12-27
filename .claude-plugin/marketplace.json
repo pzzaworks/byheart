@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "byheart",
-      "source": "./plugin",
+      "source": "./plugins/claude-code",
       "description": "Gives coding agents the API of the packages you have installed in one answer, and checks what they wrote against them.",
       "category": "development",
       "homepage": "https://byheart.pzza.works"

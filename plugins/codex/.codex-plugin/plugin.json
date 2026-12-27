@@ -17,7 +17,7 @@
     "hooks"
   ],
   "skills": "./skills/",
-  "hooks": "./hooks/codex.json",
+  "hooks": "./hooks/hooks.json",
   "interface": {
     "displayName": "Byheart",
     "shortDescription": "The real API of your packages",

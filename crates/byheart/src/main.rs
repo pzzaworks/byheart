@@ -186,7 +186,7 @@ fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Init { agents, remove } = &cli.command {
-        setup::init("byheart", agents, *remove, wishes)?;
+        setup::init("byheart", include_str!("skill.md"), agents, *remove, wishes)?;
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Nudge { agent } = &cli.command {

@@ -1,4 +1,4 @@
-# Byheart
+# Byheart for Claude Code
 
 Lets your agent look up the real API of the packages in your project, for the version that is installed, in one answer. After it writes code, Byheart checks the imports and calls against that same code on your disk. It reads npm packages, Rust crates, Python packages and Go packages. The [results](https://byheart.pzza.works/research) come from measured sessions.
 
@@ -10,23 +10,14 @@ The plugin runs the `byheart` program, so install that first. On macOS or Linux:
 brew install pzzaworks/tap/byheart
 ```
 
-or, with Node.js 20 or newer, `npm install -g byheart-cli`. Then add the plugin.
-
-In Claude Code:
+or, with Node.js 20 or newer, `npm install -g byheart-cli`. With the program there, `byheart init` sets up every agent on your machine, and you need no plugin. To have it as a plugin instead:
 
 ```
 /plugin marketplace add pzzaworks/byheart
 /plugin install byheart@byheart
 ```
 
-In Codex:
-
-```bash
-codex plugin marketplace add pzzaworks/byheart
-codex plugin add byheart@byheart
-```
-
-Run `/hooks` in Codex once and trust the hooks. If you have already run `byheart init`, the plugin leaves the work to the hooks it made, so nothing runs twice.
+If you have already run `byheart init`, the plugin leaves the work to the hooks it made, so nothing runs twice.
 
 ## What it runs
 

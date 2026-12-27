@@ -14,4 +14,4 @@ description: Use before writing code against an npm package, Rust crate, Python 
 
 For a package that is not installed, `byheart look --fetch <package>` downloads it into its own cache. This uses the network, so do it only when the user wants to know about such a package.
 
-If the command is not found, tell the user that the plugin needs the program, and point to https://byheart.pzza.works/guide.
+If the command is not found, tell the user that this needs the program, and point to https://byheart.pzza.works/guide.
